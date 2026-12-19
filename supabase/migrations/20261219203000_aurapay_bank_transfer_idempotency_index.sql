@@ -1,0 +1,1 @@
+create unique index if not exists aurapay_transfers_user_idempotency_key_uidx on public.aurapay_transfers(user_id,idempotency_key) where idempotency_key is not null;
