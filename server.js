@@ -73,7 +73,7 @@ async function api(req,res,url){
  if(url.pathname==="/api/withdrawals"&&req.method==="POST"){
   const kyc=await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id)+"&select=status,verified_at");
   if(kyc?.[0]?.status!=="verified"||!kyc?.[0]?.verified_at)throw new HttpError(403,"Complete identity verification before requesting a bank payout.");
-  const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);if(cur!=="NGN")throw new HttpError(400,"Nigerian bank payouts are currently enabled for NGN only.");if(!Number.isInteger(amt))throw new HttpError(400,"NGN bank payouts must be whole naira amounts.");
+  const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);if(cur!=="NGN")throw new HttpError(400,"Nigerian bank payouts are currently enabled for NGN only.");if(!Number.isInteger(amt)||amt>1000000)throw new HttpError(400,"NGN bank payouts must be whole naira amounts up to ₦1,000,000 per transfer.");
   const bank=String(b.bankCode||"").trim(),acct=String(b.accountNumber||"").replace(/\D/g,""),name=String(b.accountName||"").trim(),key=String(b.idempotencyKey||"").trim();
   if(!bank||!/^\d{10}$/.test(acct)||name.length<2||key.length<12)throw new HttpError(400,"Verify the bank account and enter a valid amount.");
   env("FLW_SECRET_KEY");const reference=ref("APW");
