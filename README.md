@@ -1,18 +1,17 @@
 # Aurapay-bm
-Aurapay-bm is a Node.js wallet application using Supabase Auth/Postgres and Flutterwave for payment collection and Nigerian bill payments.
+Aurapay-bm is a Node.js wallet and payments application using Supabase Auth/Postgres and Flutterwave.
 
-## Included features
-- Existing Supabase user accounts and sessions
-- Multi-currency wallet balances
-- Flutterwave hosted checkout with server-side verification and signed webhooks
-- Idempotent wallet crediting for verified deposits
-- Atomic Aurapay-to-Aurapay transfers by recipient email
-- Withdrawal requests with balance reservation and a KYC status gate
-- Flutterwave bill category, biller and item discovery; wallet reservation and bill settlement/reconciliation
-- Owner-scoped RLS on customer-visible financial records
+## Features
+- Existing Supabase accounts and email authentication
+- NGN, GHS, USD, GBP and EUR wallet balances (collection and settlement availability depends on Flutterwave account configuration)
+- Flutterwave hosted deposits, server-side verification and signed webhooks
+- Atomic Aurapay-to-Aurapay wallet transfers
+- Nigerian bank payouts through Flutterwave Transfers API, with KYC gating, idempotency, wallet reservation and status reconciliation
+- Nigerian bill categories, billers and package lookup; wallet reservation and settlement/reconciliation
+- Owner-scoped RLS and server-only privileged database operations
 
 ## Render environment
-Set the following variables on the Render service. Never expose secret keys in the browser or repository.
+Set these variables on the Render service. Never expose secret keys in the browser or repository.
 
 - `SUPABASE_URL`
 - `SUPABASE_PUBLISHABLE_KEY`
@@ -24,13 +23,14 @@ Set the following variables on the Render service. Never expose secret keys in t
 - `SUPPORTED_CURRENCIES=NGN,GHS,USD,GBP,EUR`
 - `FLW_ENVIRONMENT=test` when using test credentials.
 
-Configure Flutterwave webhook URL as `https://aurapay-bm.onrender.com/api/webhooks/flutterwave` and enable retries. The webhook signature is checked and deposit transactions are verified with Flutterwave before wallet crediting.
+Configure Flutterwave webhook URL as `https://aurapay-bm.onrender.com/api/webhooks/flutterwave` and enable retries. The webhook signature is checked; deposits, bills and payouts are reconciled against Flutterwave before final ledger settlement.
 
 ## Run
-Node.js 22+, `npm install`, `npm start`. The start script runs syntax checks first.
+Node.js 22+, `npm install`, `npm start`. Startup runs syntax checks first.
 
-## Production requirements and limitations
-- Payment methods, currencies, collection and settlement corridors depend on merchant country, account approval and Flutterwave configuration.
-- Flutterwave bill payments are currently for Nigerian billers. Flutterwave requires merchant KYC, a funded source balance and server IP allowlisting for bill-payment API access.
-- Withdrawals are submitted as `pending_review` and reserve wallet funds. This build does not automatically execute bank payouts; an authorized operations process must review and complete them.
-- Do not market Aurapay as a bank or independently hold customer funds without required CBN authorization or a licensed sponsor/settlement partner. Complete AML/KYC, sanctions, fraud, support and reconciliation controls before public production use.
+## Provider and regulatory prerequisites
+- Flutterwave transfers require Transfers via API enabled, sufficient provider source balance and server IP allowlisting.
+- Flutterwave bill payments currently support Nigerian billers and require merchant KYC, a funded source balance and server IP allowlisting.
+- NGN bank payouts are blocked until the customer KYC record is verified by an authorized operations process.
+- Flutterwave methods and currencies depend on merchant country, approval and enabled settlement corridors; a multi-currency wallet does not imply every payout corridor is active.
+- Do not market Aurapay as a bank or independently hold customer funds without the required CBN authorization or a licensed sponsor/settlement partner. Complete AML/KYC, sanctions, fraud, customer support and reconciliation controls before public production use.
