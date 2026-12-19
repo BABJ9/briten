@@ -19,7 +19,7 @@ async function userFrom(req){const token=(String(req.headers.authorization||"").
 async function db(pathname,options={}){env("SUPABASE_URL","SUPABASE_SECRET_KEY");const r=await fetch(SUPABASE_URL+"/rest/v1/"+pathname,{...options,headers:{apikey:SUPABASE_SECRET_KEY,Authorization:"Bearer "+SUPABASE_SECRET_KEY,"Content-Type":"application/json",...(options.headers||{})},signal:AbortSignal.timeout(15000)});const raw=await r.text();let data;try{data=raw?JSON.parse(raw):null;}catch{data=raw;}if(!r.ok)throw new HttpError(502,"Database operation failed ("+r.status+").");return data;}
 async function rpc(name,args){return db("rpc/"+name,{method:"POST",body:JSON.stringify(args)});}
 function ref(prefix){return prefix+"_"+Date.now().toString(36)+"_"+crypto.randomBytes(7).toString("hex");}
-function amount(v){const n=Number(v);if(!Number.isFinite(n)||n<=0||n>100000000||Math.round(n*100)!==n*100)throw new HttpError(400,"Enter a valid amount with up to 2 decimal places.");return n;}
+function amount(v){const n=Number(v);if(!Number.isFinite(n)||n<=0||n>100000000||Math.abs(Math.round(n*100)-n*100)>1e-7)throw new HttpError(400,"Enter a valid amount with up to 2 decimal places.");return n;}
 function currency(v){const c=String(v||"NGN").toUpperCase();if(!CURRENCIES.includes(c))throw new HttpError(400,"That currency is not enabled.");return c;}
 async function api(req,res,url){
  if(url.pathname==="/api/health"&&req.method==="GET")return send(res,200,{ok:true,app:"Aurapay-bm",status:"ready",configured:{supabase:Boolean(SUPABASE_URL&&SUPABASE_PUBLISHABLE_KEY&&SUPABASE_SECRET_KEY),flutterwave:Boolean(process.env.FLW_SECRET_KEY&&process.env.FLW_SECRET_HASH),currencies:CURRENCIES}});
