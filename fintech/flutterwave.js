@@ -56,7 +56,7 @@ export async function verifyTransaction(transactionId) {
 
 export function verifyWebhookSignature(headers) {
   const expected = process.env.FLW_SECRET_HASH || "";
-  const received = headers.get("verif-hash") || "";
+  const received = (typeof headers?.get === "function" ? headers.get("verif-hash") : headers?.["verif-hash"] || headers?.["Verif-Hash"]) || "";
   if (!expected || !received) return false;
   const a = Buffer.from(expected);
   const b = Buffer.from(received);
