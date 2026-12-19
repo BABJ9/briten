@@ -38,7 +38,7 @@ export async function createHostedCheckout({ txRef, amount, currency, customer, 
       tx_ref: txRef,
       amount: (amount / 100).toFixed(2),
       currency,
-      redirect_url: baseUrl() + "/payments/flutterwave/callback",
+      redirect_url: baseUrl() + "/api/payments/flutterwave/callback",
       customer,
       meta,
       customizations: { title: "Aurapay-bm", description: "Secure payment" }
