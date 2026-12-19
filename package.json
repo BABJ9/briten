@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check public/app.js && node --check public/login.js",
+    "check": "node --check server.js && node --check fintech/flutterwave.js && node --check public/app.js && node --check public/login.js",
     "prestart": "npm run check"
   }
 }
