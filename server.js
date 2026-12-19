@@ -27,6 +27,7 @@ async function api(req,res,url){
  const user=await userFrom(req);
  if(url.pathname==="/api/me"&&req.method==="GET"){
   const id=encodeURIComponent(user.id);
+  await db("aurapay_wallet_balances?on_conflict=user_id,currency",{method:"POST",headers:{Prefer:"resolution=ignore-duplicates,return=minimal"},body:JSON.stringify(CURRENCIES.map(currency=>({user_id:user.id,currency})))});
   const [wallets,ledger,deposits,withdrawals,transfers,profile,kyc]=await Promise.all([
    db("aurapay_wallet_balances?user_id=eq."+id+"&select=currency,available,pending,updated_at&order=currency"),
    db("aurapay_financial_ledger?user_id=eq."+id+"&select=reference,currency,entry_type,amount,available_delta,balance_after,description,created_at&order=created_at.desc&limit=30"),
