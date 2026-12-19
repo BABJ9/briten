@@ -1,0 +1,1 @@
+-- Applied to Supabase project nopjflcndafxuvvxpmqg; additive only. See migration body in commit history.\n
