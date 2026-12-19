@@ -38,7 +38,8 @@ async function api(req,res,url){
    db("aurapay_profiles?user_id=eq."+id+"&select=display_name").then(x=>x?.[0]||null),
    db("aurapay_kyc_checks?user_id=eq."+id+"&select=status").then(x=>x?.[0]||{status:"pending"})
   ]);
-  const displayLedger=[...ledger.filter(x=>!String(x.reference||"").startsWith("bank_reserve_")),...bankTransfers.map(t=>({reference:t.reference,currency:"NGN",entry_type:"withdrawal_request",amount:t.amount_ngn,available_delta:-Number(t.amount_ngn),description:"Bank payout to "+t.recipient_name,created_at:t.created_at,status:t.status}))].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).slice(0,40);\n  return send(res,200,{user:{id:user.id,email:user.email,name:profile?.display_name||user.user_metadata?.full_name||""},wallets,ledger:displayLedger,deposits,withdrawals,transfers,bankTransfers,kyc});
+  const displayLedger=[...ledger.filter(x=>!String(x.reference||"").startsWith("bank_reserve_")),...bankTransfers.map(t=>({reference:t.reference,currency:"NGN",entry_type:"withdrawal_request",amount:t.amount_ngn,available_delta:-Number(t.amount_ngn),description:"Bank payout to "+t.recipient_name,created_at:t.created_at,status:t.status}))].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).slice(0,40);
+  return send(res,200,{user:{id:user.id,email:user.email,name:profile?.display_name||user.user_metadata?.full_name||""},wallets,ledger:displayLedger,deposits,withdrawals,transfers,bankTransfers,kyc});
  }
  if(url.pathname==="/api/deposits"&&req.method==="POST"){
   const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);if(amt<(cur==="NGN"?100:1))throw new HttpError(400,"Deposit amount is below the minimum.");const txRef=ref("APD");
