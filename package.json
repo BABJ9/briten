@@ -1,15 +1,15 @@
 {
-  "name": "trade-me",
+  "name": "aurapay-bm",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Trade-Me trading screenshot analysis powered exclusively by Cloudflare Workers AI Gemma, with Supabase authentication and saved analysis history.",
+  "description": "Aurapay-bm multi-currency wallet and payments platform",
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check public/app.js",
+    "check": "node --check server.js && node --check public/app.js && node --check public/login.js",
     "prestart": "npm run check"
   }
 }
