@@ -1,204 +1,64 @@
 import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { createHostedCheckout, verifyTransaction, verifyWebhookSignature, assertVerifiedPayment } from "./fintech/flutterwave.js";
 
-const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const PUBLIC = path.join(ROOT, "public");
-const PORT = Number(process.env.PORT || 3000);
-const SUPABASE_URL = String(process.env.SUPABASE_URL || "").replace(/\/+$/, "");
-const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY || "";
-const CLOUDFLARE_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || "";
-const CLOUDFLARE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || "";
-const CLOUDFLARE_MODEL = process.env.CLOUDFLARE_MODEL || "@cf/google/gemma-4-26b-a4b-it";
-const CLOUDFLARE_URL = `https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions`;
-const MAX_BODY = 36 * 1024 * 1024;
-
-class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+const ROOT=path.dirname(fileURLToPath(import.meta.url)), PUBLIC=path.join(ROOT,"public"), PORT=Number(process.env.PORT||3000);
+const SUPABASE_URL=(process.env.SUPABASE_URL||"").replace(/\/+$/,"");
+const SUPABASE_PUBLISHABLE_KEY=process.env.SUPABASE_PUBLISHABLE_KEY||"";
+const SUPABASE_SECRET_KEY=process.env.SUPABASE_SECRET_KEY||"";
+const CURRENCIES=(process.env.SUPPORTED_CURRENCIES||"NGN,GHS,USD,GBP,EUR").split(",").map(x=>x.trim().toUpperCase()).filter(x=>/^[A-Z]{3}$/.test(x));
+const APP_URL=(process.env.APP_URL||"https://aurapay-bm.onrender.com").replace(/\/+$/,"");
+class HttpError extends Error{constructor(status,message){super(message);this.status=status;}}
+function send(res,status,data){res.writeHead(status,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"strict-origin-when-cross-origin"});res.end(JSON.stringify(data));}
+async function body(req,limit=1e6){let size=0,chunks=[];for await(const c of req){size+=c.length;if(size>limit)throw new HttpError(413,"Request is too large.");chunks.push(c);}try{return chunks.length?JSON.parse(Buffer.concat(chunks).toString()):{};}catch{throw new HttpError(400,"Invalid JSON body.");}}
+function env(...keys){const m=keys.filter(k=>!process.env[k]);if(m.length)throw new HttpError(503,"Service configuration is incomplete: "+m.join(", "));}
+async function userFrom(req){const token=(String(req.headers.authorization||"").match(/^Bearer\s+(.+)$/i)||[])[1];if(!token)throw new HttpError(401,"Please sign in.");env("SUPABASE_URL","SUPABASE_PUBLISHABLE_KEY");const r=await fetch(SUPABASE_URL+"/auth/v1/user",{headers:{apikey:SUPABASE_PUBLISHABLE_KEY,Authorization:"Bearer "+token},signal:AbortSignal.timeout(12000)});const u=await r.json().catch(()=>({}));if(!r.ok||!u.id)throw new HttpError(401,"Your session has expired. Sign in again.");return u;}
+async function db(pathname,options={}){env("SUPABASE_URL","SUPABASE_SECRET_KEY");const r=await fetch(SUPABASE_URL+"/rest/v1/"+pathname,{...options,headers:{apikey:SUPABASE_SECRET_KEY,Authorization:"Bearer "+SUPABASE_SECRET_KEY,"Content-Type":"application/json",...(options.headers||{})},signal:AbortSignal.timeout(15000)});const raw=await r.text();let data;try{data=raw?JSON.parse(raw):null;}catch{data=raw;}if(!r.ok)throw new HttpError(502,"Database operation failed ("+r.status+").");return data;}
+async function rpc(name,args){return db("rpc/"+name,{method:"POST",body:JSON.stringify(args)});}
+function ref(prefix){return prefix+"_"+Date.now().toString(36)+"_"+crypto.randomBytes(7).toString("hex");}
+function amount(v){const n=Number(v);if(!Number.isFinite(n)||n<=0||n>100000000||Math.round(n*100)!==n*100)throw new HttpError(400,"Enter a valid amount with up to 2 decimal places.");return n;}
+function currency(v){const c=String(v||"NGN").toUpperCase();if(!CURRENCIES.includes(c))throw new HttpError(400,"That currency is not enabled.");return c;}
+async function api(req,res,url){
+ if(url.pathname==="/api/health"&&req.method==="GET")return send(res,200,{ok:true,app:"Aurapay-bm",status:"ready",configured:{supabase:Boolean(SUPABASE_URL&&SUPABASE_PUBLISHABLE_KEY&&SUPABASE_SECRET_KEY),flutterwave:Boolean(process.env.FLW_SECRET_KEY&&process.env.FLW_SECRET_HASH),currencies:CURRENCIES}});
+ if(url.pathname==="/api/webhooks/flutterwave"&&req.method==="POST"){if(!verifyWebhookSignature(req.headers))throw new HttpError(401,"Invalid webhook signature.");const payload=await body(req);const txId=payload.data?.id;if(txId&&payload.event==="charge.completed"){const tx=await verifyTransaction(String(txId));const txRef=tx.tx_ref;const rows=await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(txRef)+"&select=reference,amount,currency,status");const d=rows?.[0];if(d&&d.status==="pending"){assertVerifiedPayment(tx,{txRef,amountMinor:Math.round(Number(d.amount)*100),currency:d.currency});await rpc("aurapay_credit_deposit",{p_reference:txRef,p_provider_transaction_id:String(txId)});}}const billTx=String(payload.data?.tx_ref||"");if(billTx){const billRows=await db("aurapay_bill_orders?provider_reference=eq."+encodeURIComponent(billTx)+"&select=reference,status");const bill=billRows?.[0];if(bill&&bill.status==="pending"){const vr=await fetch("https://api.flutterwave.com/v3/bills/"+encodeURIComponent(billTx)+"?verbose=1",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const vd=await vr.json().catch(()=>({}));if(vr.ok&&vd.status==="success"&&vd.data?.tx_ref){await rpc("aurapay_settle_bill",{p_reference:bill.reference,p_provider_reference:billTx,p_response:vd});}}}return send(res,200,{received:true});}
+ const user=await userFrom(req);
+ if(url.pathname==="/api/me"&&req.method==="GET"){
+  const id=encodeURIComponent(user.id);
+  await db("aurapay_wallet_balances?on_conflict=user_id,currency",{method:"POST",headers:{Prefer:"resolution=ignore-duplicates,return=minimal"},body:JSON.stringify(CURRENCIES.map(currency=>({user_id:user.id,currency})))});
+  const [wallets,ledger,deposits,withdrawals,transfers,profile,kyc]=await Promise.all([
+   db("aurapay_wallet_balances?user_id=eq."+id+"&select=currency,available,pending,updated_at&order=currency"),
+   db("aurapay_financial_ledger?user_id=eq."+id+"&select=reference,currency,entry_type,amount,available_delta,balance_after,description,created_at&order=created_at.desc&limit=30"),
+   db("aurapay_deposit_intents?user_id=eq."+id+"&select=reference,currency,amount,status,created_at&order=created_at.desc&limit=10"),
+   db("aurapay_withdrawal_requests?user_id=eq."+id+"&select=reference,currency,amount,status,created_at&order=created_at.desc&limit=10"),
+   db("aurapay_internal_transfers?or=(sender_user_id.eq."+id+",recipient_user_id.eq."+id+")&select=reference,currency,amount,note,created_at,sender_user_id,recipient_user_id&order=created_at.desc&limit=10"),
+   db("aurapay_profiles?user_id=eq."+id+"&select=display_name").then(x=>x?.[0]||null),
+   db("aurapay_kyc_checks?user_id=eq."+id+"&select=status").then(x=>x?.[0]||{status:"pending"})
+  ]);
+  return send(res,200,{user:{id:user.id,email:user.email,name:profile?.display_name||user.user_metadata?.full_name||""},wallets,ledger,deposits,withdrawals,transfers,kyc});
+ }
+ if(url.pathname==="/api/deposits"&&req.method==="POST"){
+  const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);if(amt<(cur==="NGN"?100:1))throw new HttpError(400,"Deposit amount is below the minimum.");const txRef=ref("APD");
+  const intent={user_id:user.id,currency:cur,amount:amt,reference:txRef,status:"pending"};
+  await db("aurapay_deposit_intents",{method:"POST",headers:{Prefer:"return=minimal"},body:JSON.stringify(intent)});
+  try{const checkout=await createHostedCheckout({txRef,amount:Math.round(amt*100),currency:cur,customer:{email:user.email,name:String(b.name||user.user_metadata?.full_name||"Aurapay customer").slice(0,100)},meta:{user_id:user.id,product:"wallet_funding"}});await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(txRef),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({checkout_url:checkout.checkoutUrl})});return send(res,201,{checkoutUrl:checkout.checkoutUrl,reference:txRef});}
+  catch(e){await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(txRef),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})}).catch(()=>{});throw e;}
+ }
+ if(url.pathname==="/api/payments/flutterwave/callback"&&req.method==="GET"){
+  const txId=url.searchParams.get("transaction_id"),txRef=url.searchParams.get("tx_ref");if(!txId||!txRef)throw new HttpError(400,"Payment reference is missing.");const rows=await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(txRef)+"&user_id=eq."+encodeURIComponent(user.id)+"&select=reference,amount,currency,status");const d=rows?.[0];if(!d)throw new HttpError(404,"Deposit not found.");if(d.status==="pending"){const tx=await verifyTransaction(txId);assertVerifiedPayment(tx,{txRef,amountMinor:Math.round(Number(d.amount)*100),currency:d.currency});await rpc("aurapay_credit_deposit",{p_reference:txRef,p_provider_transaction_id:txId});}res.writeHead(302,{Location:"/?payment=verified"});return res.end();
+ }
+ if(url.pathname==="/api/transfers/internal"&&req.method==="POST"){const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);const result=await rpc("aurapay_internal_transfer",{p_sender:user.id,p_recipient_email:String(b.recipientEmail||"").trim(),p_currency:cur,p_amount:amt,p_reference:ref("APT"),p_note:String(b.note||"").slice(0,140)});return send(res,201,result);}
+ if(url.pathname==="/api/withdrawals"&&req.method==="POST"){const kyc=await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id)+"&select=status");if(kyc?.[0]?.status!=="verified")throw new HttpError(403,"Complete identity verification before requesting a withdrawal.");const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);if(cur!=="NGN")throw new HttpError(400,"Bank withdrawals are currently enabled for NGN only.");const bank=String(b.bankCode||"").trim(),acct=String(b.accountNumber||"").replace(/\D/g,""),name=String(b.accountName||"").trim();if(!bank||!/^\d{10}$/.test(acct)||!name)throw new HttpError(400,"Enter a valid bank, 10-digit account number and account name.");const result=await rpc("aurapay_request_withdrawal",{p_user:user.id,p_currency:cur,p_amount:amt,p_bank_code:bank,p_account_number:acct,p_account_name:name,p_reference:ref("APW")});return send(res,201,result);}
+ if(url.pathname==="/api/bills/status"&&req.method==="GET"){const ownRef=String(url.searchParams.get("reference")||"");if(!ownRef)throw new HttpError(400,"Bill reference is required.");const rows=await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(ownRef)+"&user_id=eq."+encodeURIComponent(user.id)+"&select=reference,status,provider_reference");const order=rows?.[0];if(!order)throw new HttpError(404,"Bill order not found.");if(order.status==="pending"&&order.provider_reference){const r=await fetch("https://api.flutterwave.com/v3/bills/"+encodeURIComponent(order.provider_reference)+"?verbose=1",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const d=await r.json().catch(()=>({}));if(r.ok&&d.status==="success"&&d.data?.tx_ref){await rpc("aurapay_settle_bill",{p_reference:ownRef,p_provider_reference:order.provider_reference,p_response:d});order.status="successful";}}return send(res,200,{reference:ownRef,status:order.status});}
+ if(url.pathname==="/api/bills/categories"&&req.method==="GET"){env("FLW_SECRET_KEY");const r=await fetch("https://api.flutterwave.com/v3/top-bill-categories?country=NG",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(15000)});const d=await r.json().catch(()=>({}));if(!r.ok||d.status==="error")throw new HttpError(502,"Bill categories are temporarily unavailable.");return send(res,200,{categories:d.data||[]});}
+ if(url.pathname==="/api/bills/billers"&&req.method==="GET"){const category=String(url.searchParams.get("category")||"").trim();if(!category)throw new HttpError(400,"Choose a bill category.");env("FLW_SECRET_KEY");const r=await fetch("https://api.flutterwave.com/v3/bills/"+encodeURIComponent(category)+"/billers?country=NG",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(15000)});const d=await r.json().catch(()=>({}));if(!r.ok||d.status==="error")throw new HttpError(502,"Billers are temporarily unavailable.");return send(res,200,{billers:d.data||[]});}
+ if(url.pathname==="/api/bills/items"&&req.method==="GET"){const biller=String(url.searchParams.get("billerCode")||"").trim();if(!biller)throw new HttpError(400,"Choose a biller.");env("FLW_SECRET_KEY");const r=await fetch("https://api.flutterwave.com/v3/billers/"+encodeURIComponent(biller)+"/items",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(15000)});const d=await r.json().catch(()=>({}));if(!r.ok||d.status==="error")throw new HttpError(502,"Bill packages are temporarily unavailable.");return send(res,200,{items:d.data||[]});}
+ if(url.pathname==="/api/bills"&&req.method==="POST"){const b=await body(req);const cur=currency(b.currency||"NGN");if(cur!=="NGN")throw new HttpError(400,"Flutterwave bill payment is currently configured for NGN.");const amt=amount(b.amount);const biller=String(b.billerCode||"").trim();const item=String(b.itemCode||"").trim();const customer=String(b.customerId||"").trim();const category=String(b.category||"utility").slice(0,80);if(!biller||!item||!customer)throw new HttpError(400,"Choose a biller and package, then enter the customer or meter number.");const reference=ref("APB");await rpc("aurapay_reserve_bill",{p_user:user.id,p_currency:cur,p_amount:amt,p_reference:reference,p_category:category,p_biller_code:biller,p_item_code:item,p_customer_id:customer});let providerPaid=false;try{env("FLW_SECRET_KEY");const pr=await fetch("https://api.flutterwave.com/v3/billers/"+encodeURIComponent(biller)+"/items/"+encodeURIComponent(item)+"/payment",{method:"POST",headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY,"Content-Type":"application/json"},body:JSON.stringify({country:"NG",customer_id:customer,amount:amt,reference,callback_url:APP_URL+"/api/webhooks/flutterwave"}),signal:AbortSignal.timeout(20000)});const result=await pr.json().catch(()=>({}));if(!pr.ok||result.status==="error"){await rpc("aurapay_release_bill",{p_reference:reference,p_response:result});throw new HttpError(502,result.message||"The biller could not complete this payment. Reserved funds have been released.");}const providerCode=String(result.data?.code||"");await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",provider_reference:String(result.data?.tx_ref||result.data?.reference||""),provider_response:result})});if(providerCode==="200"){providerPaid=true;await rpc("aurapay_settle_bill",{p_reference:reference,p_provider_reference:String(result.data?.tx_ref||result.data?.reference||reference),p_response:result});return send(res,201,{ok:true,status:"successful",reference,message:"Bill payment completed."});}await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",provider_reference:String(result.data?.tx_ref||result.data?.reference||""),provider_response:result})});return send(res,202,{ok:true,status:"pending",reference,message:"The biller is still processing. Your funds remain reserved until confirmation."});}catch(e){if(!providerPaid&&e.status!==202&&!(e instanceof HttpError&&e.status===502&&/Reserved funds have been released/.test(e.message)))await rpc("aurapay_release_bill",{p_reference:reference,p_response:{error:String(e.message||e)}}).catch(()=>{});throw e;}}
+ if(url.pathname==="/api/banks"&&req.method==="GET"){env("FLW_SECRET_KEY");const r=await fetch("https://api.flutterwave.com/v3/banks/NG",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(15000)});const d=await r.json().catch(()=>({}));if(!r.ok||d.status==="error")throw new HttpError(502,"Bank directory is temporarily unavailable.");return send(res,200,{banks:d.data||[]});}
+ throw new HttpError(404,"API route not found.");
 }
-function json(res, status, data) {
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
-  res.end(JSON.stringify(data));
-}
-async function readBody(req) {
-  const chunks = []; let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > MAX_BODY) throw new HttpError(413, "Request is too large.");
-    chunks.push(chunk);
-  }
-  if (!chunks.length) return {};
-  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-  catch { throw new HttpError(400, "Request body must be valid JSON."); }
-}
-function requiredEnv(...keys) {
-  const missing = keys.filter(k => !process.env[k]);
-  if (missing.length) throw new HttpError(503, "Trade-Me is not configured. Missing: " + missing.join(", ") + ".");
-}
-async function requireUser(req) {
-  const token = (String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i) || [])[1] || "";
-  if (!token) throw new HttpError(401, "Sign in to continue.");
-  requiredEnv("SUPABASE_URL", "SUPABASE_PUBLISHABLE_KEY");
-  const r = await fetch(SUPABASE_URL + "/auth/v1/user", {
-    headers: { apikey: SUPABASE_PUBLISHABLE_KEY, Authorization: "Bearer " + token, Accept: "application/json" },
-    signal: AbortSignal.timeout(12000)
-  });
-  const user = await r.json().catch(() => ({}));
-  if (!r.ok || !user.id) throw new HttpError(401, "Your session has expired. Please sign in again.");
-  return { user, token };
-}
-
-const SYSTEM_PROMPT = "You are Trade-Me's institutional-style technical analysis engine. Produce a clear, disciplined trading terminal report inspired by the depth and information hierarchy of leading professional exchange chart-analysis screens, but do not mention, imitate logos, or claim affiliation with any exchange or third-party service. Analyze ONLY what is visible in uploaded chart screenshots and details supplied by the user. Do not claim live market access, current prices, order-book data, funding, open interest, news, or indicator values unless explicitly visible/provided. Never fabricate price levels, candles, indicators, timestamps or market data. If the screenshot is blurry, cropped, missing its price scale, or ambiguous, clearly state the limitation and default to WAIT.\n\nFor every chart analysis use this exact structured report, with concise, specific bullet points:\n1. MARKET SNAPSHOT — asset/pair and timeframe (use Unknown if not shown), visible price context, session/context only if evidenced.\n2. TREND & MARKET STRUCTURE — bullish/bearish/ranging; swing highs/lows; HH/HL or LH/LL; BOS/CHOCH only when clearly evidenced; momentum and candle behaviour.\n3. KEY LEVELS — support, resistance, supply/demand or liquidity zones; give exact prices only when readable, otherwise describe the zone without guessing.\n4. INDICATOR READ — interpret only indicators visibly present and legible; otherwise say Not visible.\n5. TRADE PLAN — BIAS: exactly BUY, SELL, WAIT or NEUTRAL; setup type; entry or entry zone; stop/invalidation; TP1, TP2 and TP3 if justified; estimated risk/reward only when levels allow calculation. For every unavailable level write Not reliably identifiable. Never force a trade.\n6. CONFIRMATION CHECKLIST — concrete candle close, retest, breakout, rejection or momentum evidence needed before entry.\n7. INVALIDATION & RISK — what would disprove the setup, nearby opposing levels, volatility/stop placement cautions, and why standing aside may be better.\n8. CONFIDENCE — 0–100 score for the quality/completeness of the visible evidence, NOT a probability of profit or win rate; explain the score.\n9. FINAL VERDICT — one-line actionable summary: BUY / SELL / WAIT / NEUTRAL, with the key reason.\n\nKeep the analysis balanced and avoid false precision. If the user asks a follow-up question, answer conversationally but preserve the same evidence-only discipline. Never promise profit, guarantee accuracy, or encourage reckless leverage. This is educational chart interpretation, not personalized financial advice. Do not give financial advice disclaimers repeatedly; keep one concise risk reminder when relevant.";
-
-function signalOf(s) {
-  const m = s.match(/(?:TRADE BIAS|BIAS|SIGNAL)\s*[:：-]*\s*(BUY|SELL|WAIT|NEUTRAL)/i);
-  return m ? m[1].toUpperCase() : "WAIT";
-}
-function confidenceOf(s) {
-  const m = s.match(/CONFIDENCE\s*[:：-]*\s*(\d{1,3})\s*%?/i);
-  return m ? Math.min(100, Number(m[1])) : null;
-}
-
-async function callCloudflare(history, parts) {
-  requiredEnv("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN");
-  const messages = [{ role: "system", content: SYSTEM_PROMPT }];
-  for (const item of history) {
-    if (!item || typeof item.content !== "string") continue;
-    messages.push({ role: item.role === "assistant" || item.role === "model" ? "assistant" : "user", content: item.content.slice(0, 6000) });
-  }
-  const content = parts.map(part => part.inlineData
-    ? { type: "image_url", image_url: { url: "data:" + part.inlineData.mimeType + ";base64," + part.inlineData.data } }
-    : { type: "text", text: part.text });
-  messages.push({ role: "user", content });
-  let r;
-  try {
-    r = await fetch(CLOUDFLARE_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + CLOUDFLARE_API_TOKEN },
-      body: JSON.stringify({ model: CLOUDFLARE_MODEL, messages, temperature: 0.2, max_tokens: 2400, stream: false }),
-      signal: AbortSignal.timeout(90000)
-    });
-  } catch (e) {
-    throw new HttpError(502, e.name === "TimeoutError" ? "Cloudflare AI took too long. Please retry." : "Cloudflare AI is temporarily unreachable.");
-  }
-  const data = await r.json().catch(() => ({}));
-  const providerErrors = Array.isArray(data.errors) ? data.errors.map(x => x?.message).filter(Boolean) : [];
-  const detail = data.error?.message || data.message || providerErrors.join("; ") || "The AI provider rejected the request.";
-  if (!r.ok || data.success === false || data.error) {
-    console.error("Cloudflare Gemma error:", r.status, String(detail).slice(0, 500));
-    if (r.status === 401 || r.status === 403) {
-      throw new HttpError(502, "Cloudflare Workers AI authentication or permission failed. Check the API token has Workers AI access.");
-    }
-    if (r.status === 402 || /billing|credit|payment|provider credentials|required/i.test(String(detail))) {
-      throw new HttpError(502, "Cloudflare Workers AI account needs available credits or active billing for Gemma.");
-    }
-    if (r.status === 429) throw new HttpError(429, "Gemma is rate-limited right now. Please retry shortly.");
-    throw new HttpError(502, "Gemma request failed: " + String(detail).slice(0, 220));
-  }
-  const raw = data.choices?.[0]?.message?.content
-    ?? data.result?.response
-    ?? data.result?.output_text
-    ?? data.result?.content
-    ?? data.response;
-  const answer = Array.isArray(raw)
-    ? raw.map(x => typeof x === "string" ? x : (x?.text || x?.content || "")).join("\n").trim()
-    : typeof raw === "string" ? raw.trim()
-    : raw && typeof raw === "object" ? String(raw.text || raw.content || "").trim()
-    : "";
-  if (!answer) {
-    console.error("Cloudflare Gemma returned no text:", JSON.stringify({ keys:Object.keys(data || {}), finish_reason:data.choices?.[0]?.finish_reason || null }).slice(0, 500));
-    throw new HttpError(502, "Gemma returned an empty reply. Retry with a clearer screenshot or shorter question.");
-  }
-  return { answer, model: CLOUDFLARE_MODEL };
-}
-
-async function saveAnalysis(token, user, body, analysis) {
-  const record = {
-    user_id: user.id,
-    symbol: String(body.symbol || "").slice(0, 40) || null,
-    timeframe: String(body.timeframe || "").slice(0, 30) || null,
-    prompt: String(body.message || "Analyze uploaded trading screenshot").slice(0, 5000),
-    analysis, signal: signalOf(analysis), confidence: confidenceOf(analysis)
-  };
-  const r = await fetch(SUPABASE_URL + "/rest/v1/trade_analyses", {
-    method: "POST",
-    headers: { apikey: SUPABASE_PUBLISHABLE_KEY, Authorization: "Bearer " + token, "Content-Type": "application/json", Prefer: "return=representation" },
-    body: JSON.stringify(record), signal: AbortSignal.timeout(15000)
-  });
-  if (!r.ok) {
-    console.error("Analysis save failed:", r.status, (await r.text().catch(() => "")).slice(0, 250));
-    return { saved: false, analysisId: null };
-  }
-  const rows = await r.json().catch(() => []);
-  return { saved: true, analysisId: rows[0]?.id || null };
-}
-
-async function handleApi(req, res, url) {
-  if (url.pathname === "/api/health" && req.method === "GET") {
-    return json(res, 200, {
-      ok: true, app: "Trade-Me", status: "ready",
-      configured: {
-        authentication: Boolean(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY),
-        database: Boolean(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY),
-        ai: Boolean(CLOUDFLARE_ACCOUNT_ID && CLOUDFLARE_API_TOKEN),
-        provider: "Cloudflare Workers AI · Google Gemma", model: CLOUDFLARE_MODEL
-      }
-    });
-  }
-  if (url.pathname !== "/api/trading/analyze" || req.method !== "POST") throw new HttpError(404, "Trade-Me endpoint not found.");
-  const auth = await requireUser(req);
-  const body = await readBody(req);
-  const message = String(body.message || "").trim();
-  const images = Array.isArray(body.images) ? body.images.slice(0, 4) : [];
-  if (!message && !images.length) throw new HttpError(400, "Upload a chart screenshot or ask a trading question.");
-  if (message.length > 12000) throw new HttpError(400, "Keep your message under 12,000 characters.");
-  const history = Array.isArray(body.history) ? body.history.slice(-16).filter(x => x && ["user", "assistant", "model"].includes(x.role) && typeof x.content === "string") : [];
-  const parts = [{ text: message || "Analyze this trading chart screenshot carefully." }];
-  let total = 0;
-  for (const item of images) {
-    const raw = String(item?.data || "");
-    const m = raw.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/);
-    if (!m) throw new HttpError(400, "Use PNG, JPG or WEBP screenshots only.");
-    const bytes = Buffer.from(m[2], "base64");
-    total += bytes.length;
-    if (!bytes.length || bytes.length > 8 * 1024 * 1024 || total > 16 * 1024 * 1024) throw new HttpError(413, "Each image must be under 8 MB and total image size under 16 MB.");
-    parts.push({ inlineData: { mimeType: m[1], data: m[2] } });
-  }
-  const result = await callCloudflare(history, parts);
-  const reply = result.answer;
-  const saved = await saveAnalysis(auth.token, auth.user, body, reply);
-  return json(res, 200, { reply, model: result.model, provider: "Cloudflare Workers AI · Google Gemma", signal: signalOf(reply), confidence: confidenceOf(reply), ...saved });
-}
-
-const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".ico": "image/x-icon", ".json": "application/json; charset=utf-8" };
-async function staticFile(req, res, url) {
-  if (url.pathname === "/config.js") {
-    const cfg = { supabaseUrl: SUPABASE_URL, supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY };
-    res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
-    return res.end("window.TRADEME_CONFIG=" + JSON.stringify(cfg) + ";");
-  }
-  const relative = url.pathname === "/" ? "index.html" : (url.pathname === "/login" || url.pathname === "/login/") ? "login.html" : decodeURIComponent(url.pathname).replace(/^\/+/, "");
-  if (relative.includes("..") || relative.includes("\\") || relative.startsWith("api/")) return json(res, 404, { error: "Not found." });
-  const target = path.join(PUBLIC, relative);
-  if (!target.startsWith(PUBLIC + path.sep)) return json(res, 404, { error: "Not found." });
-  try {
-    const content = await fs.readFile(target), ext = path.extname(target).toLowerCase();
-    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream", "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "strict-origin-when-cross-origin", "X-Frame-Options": "DENY" });
-    res.end(content);
-  } catch { json(res, 404, { error: "Not found." }); }
-}
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", "http://" + (req.headers.host || "localhost"));
-  try {
-    if (url.pathname.startsWith("/api/")) { await handleApi(req, res, url); return; }
-    if (req.method !== "GET" && req.method !== "HEAD") return json(res, 405, { error: "Method not allowed." });
-    await staticFile(req, res, url);
-  } catch (e) {
-    const status = Number(e.status || 500);
-    if (status >= 500) console.error("Trade-Me request failed:", e.message || e);
-    if (!res.headersSent) json(res, status, { error: e instanceof HttpError ? e.message : "Trade-Me could not complete that request. Please retry." });
-    else res.end();
-  }
-});
-server.listen(PORT, "0.0.0.0", () => console.log("Trade-Me listening on " + PORT + "; Cloudflare Workers AI · " + CLOUDFLARE_MODEL));
+const mime={".html":"text/html; charset=utf-8",".css":"text/css; charset=utf-8",".js":"text/javascript; charset=utf-8",".svg":"image/svg+xml",".png":"image/png",".jpg":"image/jpeg",".webp":"image/webp"};
+async function staticFile(req,res,url){if(url.pathname==="/config.js"){res.writeHead(200,{"Content-Type":"text/javascript; charset=utf-8","Cache-Control":"no-store"});return res.end("window.AURAPAY_CONFIG="+JSON.stringify({supabaseUrl:SUPABASE_URL,supabasePublishableKey:SUPABASE_PUBLISHABLE_KEY,currencies:CURRENCIES})+";");}let rel=url.pathname==="/"?"index.html":url.pathname==="/login"?"login.html":decodeURIComponent(url.pathname).replace(/^\/+/, "");if(rel.includes("..")||rel.startsWith("api/"))return send(res,404,{error:"Not found"});const file=path.join(PUBLIC,rel);try{const data=await fs.readFile(file);res.writeHead(200,{"Content-Type":mime[path.extname(file)]||"application/octet-stream","Cache-Control":rel.endsWith(".html")?"no-store":"public,max-age=300","X-Frame-Options":"DENY","X-Content-Type-Options":"nosniff"});res.end(data);}catch{return send(res,404,{error:"Not found"});}}
+http.createServer(async(req,res)=>{const url=new URL(req.url||"/","http://"+(req.headers.host||"localhost"));try{if(url.pathname.startsWith("/api/"))await api(req,res,url);else if(req.method==="GET"||req.method==="HEAD")await staticFile(req,res,url);else send(res,405,{error:"Method not allowed"});}catch(e){const s=Number(e.status||500);if(s>=500)console.error("Aurapay error:",e.message);if(!res.headersSent)send(res,s,{error:e instanceof HttpError?e.message:"The request could not be completed. Please retry."});else res.end();}}).listen(PORT,"0.0.0.0",()=>console.log("Aurapay-bm listening on "+PORT));
