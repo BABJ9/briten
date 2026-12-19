@@ -36,7 +36,7 @@ async function api(req,res,url){
    db("aurapay_internal_transfers?or=(sender_user_id.eq."+id+",recipient_user_id.eq."+id+")&select=reference,currency,amount,note,created_at,sender_user_id,recipient_user_id&order=created_at.desc&limit=10"),
    db("aurapay_transfers?user_id=eq."+id+"&select=reference,amount_ngn,status,recipient_name,created_at&order=created_at.desc&limit=10"),
    db("aurapay_profiles?user_id=eq."+id+"&select=display_name").then(x=>x?.[0]||null),
-   db("aurapay_kyc_checks?user_id=eq."+id+"&select=status").then(x=>x?.[0]||{status:"pending"})
+   db("aurapay_kyc_checks?user_id=eq."+id+"&select=status,verified_at").then(x=>x?.[0]||{status:"pending",verified_at:null})
   ]);
   const displayLedger=[...ledger.filter(x=>!String(x.reference||"").startsWith("bank_reserve_")),...bankTransfers.map(t=>({reference:t.reference,currency:"NGN",entry_type:"withdrawal_request",amount:t.amount_ngn,available_delta:-Number(t.amount_ngn),description:"Bank payout to "+t.recipient_name,created_at:t.created_at,status:t.status}))].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).slice(0,40);
   return send(res,200,{user:{id:user.id,email:user.email,name:profile?.display_name||user.user_metadata?.full_name||""},wallets,ledger:displayLedger,deposits,withdrawals,transfers,bankTransfers,kyc});
