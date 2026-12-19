@@ -33,7 +33,8 @@ async function api(req,res,url){
    db("aurapay_financial_ledger?user_id=eq."+id+"&select=reference,currency,entry_type,amount,available_delta,balance_after,description,created_at&order=created_at.desc&limit=30"),
    db("aurapay_deposit_intents?user_id=eq."+id+"&select=reference,currency,amount,status,created_at&order=created_at.desc&limit=10"),
    db("aurapay_withdrawal_requests?user_id=eq."+id+"&select=reference,currency,amount,status,created_at&order=created_at.desc&limit=10"),
-   db("aurapay_internal_transfers?or=(sender_user_id.eq."+id+",recipient_user_id.eq."+id+")&select=reference,currency,amount,note,created_at,sender_user_id,recipient_user_id&order=created_at.desc&limit=10"),\n   db("aurapay_transfers?user_id=eq."+id+"&select=reference,amount_ngn,status,recipient_name,created_at&order=created_at.desc&limit=10"),
+   db("aurapay_internal_transfers?or=(sender_user_id.eq."+id+",recipient_user_id.eq."+id+")&select=reference,currency,amount,note,created_at,sender_user_id,recipient_user_id&order=created_at.desc&limit=10"),
+   db("aurapay_transfers?user_id=eq."+id+"&select=reference,amount_ngn,status,recipient_name,created_at&order=created_at.desc&limit=10"),
    db("aurapay_profiles?user_id=eq."+id+"&select=display_name").then(x=>x?.[0]||null),
    db("aurapay_kyc_checks?user_id=eq."+id+"&select=status").then(x=>x?.[0]||{status:"pending"})
   ]);
