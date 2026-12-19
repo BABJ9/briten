@@ -58,7 +58,7 @@ async function api(req,res,url){
   const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);if(cur!=="NGN")throw new HttpError(400,"Nigerian bank payouts are currently enabled for NGN only.");if(!Number.isInteger(amt))throw new HttpError(400,"NGN bank payouts must be whole naira amounts.");
   const bank=String(b.bankCode||"").trim(),acct=String(b.accountNumber||"").replace(/\D/g,""),name=String(b.accountName||"").trim(),key=String(b.idempotencyKey||"").trim();
   if(!bank||!/^\d{10}$/.test(acct)||name.length<2||key.length<12)throw new HttpError(400,"Verify the bank account and enter a valid amount.");
-  const reference=ref("APW");
+  env("FLW_SECRET_KEY");const reference=ref("APW");
   const reserved=await rpc("aurapay_reserve_bank_transfer_v2",{p_user_id:user.id,p_reference:reference,p_idempotency_key:key,p_account_number:acct,p_bank_code:bank,p_recipient_name:name,p_amount:amt,p_narration:String(b.note||"Aurapay wallet withdrawal").slice(0,140)});
   if(reserved?.duplicate)return send(res,200,{ok:true,duplicate:true,reference:reserved.reference,status:reserved.status,message:"This withdrawal request was already submitted."});
   let provider;
