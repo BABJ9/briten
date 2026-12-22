@@ -28,3 +28,10 @@ body{background:var(--bg);color:var(--ink)}
 .notice .field input[type=file]{background:#0b1424}
 .api-key-row{border-bottom-color:var(--line)}
 @media(prefers-reduced-motion:no-preference){.sidebar{transition:background-color .2s,color .2s}}
+
+/* Permanent account and embedded identity verification */
+.nuban-card{margin:18px 0 22px;max-width:none;background:#111b2d;border-color:#263247;color:#e8edf7}
+.nuban-card h2{font:700 17px Manrope;margin:0 0 8px}.nuban-card p{color:#96a3b8;font-size:12px;line-height:1.6}
+.nuban-line{display:flex;justify-content:space-between;gap:16px;padding:12px 0;border-bottom:1px solid #263247;font-size:12px}.nuban-line span{color:#96a3b8}.nuban-line b{color:#edf3ff;text-align:right;overflow-wrap:anywhere}
+.sumsub-card{background:#111b2d;border-color:#263247;color:#e8edf7}.sumsub-card #sumsub-websdk-container{width:100%;min-height:0;margin-top:20px;border-radius:12px;overflow:hidden}.sumsub-card .text-button{margin-left:12px}
+#startKyc:disabled{opacity:.65;cursor:not-allowed}
