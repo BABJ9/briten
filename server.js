@@ -59,6 +59,7 @@ async function reconcileBill(reference,providerTxRef=""){
  return "pending";
 }
 
+async function requireVerifiedKyc(userId){const rows=await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(userId)+"&select=status,verified_at");if(rows?.[0]?.status!=="verified"||!rows?.[0]?.verified_at)throw new HttpError(403,"Complete identity verification before using wallet and payment features.");}
 async function clubKonnectGet(endpoint,params={}){
  env("CLUBKONNECT_USERID","CLUBKONNECT_API_KEY");
  const u=new URL("https://www.nellobytesystems.com/"+endpoint);
@@ -85,8 +86,9 @@ async function api(req,res,url){
    const providerFirst=bvn.firstName||bvn.first_name||record.first_name||"",providerLast=bvn.surname||bvn.lastName||bvn.last_name||record.last_name||"";
    const [given,surname]=String(check.full_name||"").trim().split(/\s+/,2);
    if(!vr.ok||vd.status!=="success"||idNumber.length!==11||cleanProviderName(given)!==cleanProviderName(providerFirst)||cleanProviderName(surname)!==cleanProviderName(providerLast))throw new Error("BVN consent or name matching could not be confirmed.");
-   const emailRows=await db("profiles?select=id,email&id=eq."+encodeURIComponent(check.user_id)).catch(()=>[]);
-   const account=await createPermanentNuban(check.user_id,{idType:"BVN",idNumber,email:emailRows?.[0]?.email||"",firstName:given,lastName:surname,phone:check.phone||""});
+   const authUserResponse=await fetch(SUPABASE_URL+"/auth/v1/admin/users/"+encodeURIComponent(check.user_id),{headers:{apikey:SUPABASE_SECRET_KEY,Authorization:"Bearer "+SUPABASE_SECRET_KEY},signal:AbortSignal.timeout(12000)});
+   const authUser=await authUserResponse.json().catch(()=>({}));
+   const account=await createPermanentNuban(check.user_id,{idType:"BVN",idNumber,email:authUser.email||"",firstName:given,lastName:surname,phone:check.phone||""});
    const now=new Date().toISOString();
    await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(check.user_id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"verified",provider:"flutterwave_bvn_consent",verified_at:now,review_note:null,updated_at:now})});
    res.writeHead(302,{Location:APP_URL+"/kyc?identity=verified"});return res.end();
@@ -102,6 +104,12 @@ async function api(req,res,url){
   if(route==="/api/v1/transactions"){const transactions=await db("aurapay_financial_ledger?user_id=eq."+id+"&select=reference,currency,entry_type,amount,available_delta,description,created_at&order=created_at.desc&limit=100");return send(res,200,{data:transactions});}
   throw new HttpError(404,"Developer API endpoint not found.");
  }
+ if(url.pathname==="/api/clubkonnect/callback"&&req.method==="GET"){
+  const requestId=String(url.searchParams.get("requestid")||"");
+  if(requestId){const rows=await db("aurapay_bill_orders?provider_reference=eq."+encodeURIComponent("CK:"+requestId)+"&select=reference,status");if(rows?.[0]?.status==="pending")await reconcileBill(rows[0].reference);}
+  return send(res,200,{received:true});
+ }
+
  const user=await userFrom(req);
 
  if(url.pathname==="/api/clubkonnect/catalog"&&req.method==="GET"){
@@ -127,6 +135,7 @@ async function api(req,res,url){
   return send(res,200,{valid:true,customerName:name,data:result});
  }
  if(url.pathname==="/api/clubkonnect/purchase"&&req.method==="POST"){
+  await requireVerifiedKyc(user.id);
   const b=await body(req),type=String(b.type||"").toLowerCase(),provider=String(b.provider||""),customer=String(b.customerId||"").trim(),phone=String(b.phone||"").trim(),amt=type==="airtime"||type==="electricity"?amount(b.amount):0;
   if(!["airtime","cable","electricity"].includes(type))throw new HttpError(400,"Supported ClubKonnect purchases are airtime, cable TV and electricity.");
   if(!customer||!provider)throw new HttpError(400,"Select a provider and enter the customer number.");
@@ -149,11 +158,6 @@ async function api(req,res,url){
   }
   await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",provider_reference:"CK:"+requestId,provider_response:{provider:"clubkonnect",request_id:requestId,order_id:String(result.orderid||""),response:result}})});
   return send(res,202,{ok:true,reference,status:"pending",message:"Your purchase was accepted and is awaiting provider confirmation."});
- }
- if(url.pathname==="/api/clubkonnect/callback"&&req.method==="GET"){
-  const requestId=String(url.searchParams.get("requestid")||"");
-  if(requestId){const rows=await db("aurapay_bill_orders?provider_reference=eq."+encodeURIComponent("CK:"+requestId)+"&select=reference,status");if(rows?.[0]?.status==="pending")await reconcileBill(rows[0].reference);}
-  return send(res,200,{received:true});
  }
 
  if(url.pathname==="/api/developer/keys"&&req.method==="GET"){const keys=await db("aurapay_developer_api_keys?user_id=eq."+encodeURIComponent(user.id)+"&select=id,name,key_prefix,scopes,created_at,last_used_at,expires_at,revoked_at&order=created_at.desc");return send(res,200,{keys});}
@@ -211,6 +215,7 @@ async function api(req,res,url){
   return send(res,200,{user:{id:user.id,email:user.email,name:profile?.display_name||user.user_metadata?.full_name||""},wallets,ledger:displayLedger,deposits,withdrawals,transfers,bankTransfers,billOrders,kyc,nuban:accounts});
  }
  if(url.pathname==="/api/deposits"&&req.method==="POST"){
+  await requireVerifiedKyc(user.id);
   const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);if(amt<(cur==="NGN"?100:1))throw new HttpError(400,"Deposit amount is below the minimum.");const txRef=ref("APD");
   const intent={user_id:user.id,currency:cur,amount:amt,reference:txRef,status:"pending"};
   await db("aurapay_deposit_intents",{method:"POST",headers:{Prefer:"return=minimal"},body:JSON.stringify(intent)});
@@ -220,7 +225,7 @@ async function api(req,res,url){
  if(url.pathname==="/api/payments/flutterwave/callback"&&req.method==="GET"){
   const txId=url.searchParams.get("transaction_id"),txRef=url.searchParams.get("tx_ref");if(!txId||!txRef)throw new HttpError(400,"Payment reference is missing.");const rows=await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(txRef)+"&user_id=eq."+encodeURIComponent(user.id)+"&select=reference,amount,currency,status");const d=rows?.[0];if(!d)throw new HttpError(404,"Deposit not found.");if(d.status==="pending"){const tx=await verifyTransaction(txId);if(tx.status==="successful"){assertVerifiedPayment(tx,{txRef,amountMinor:Math.round(Number(d.amount)*100),currency:d.currency});await rpc("aurapay_credit_deposit",{p_reference:txRef,p_provider_transaction_id:txId});}else if(["failed","cancelled"].includes(String(tx.status||"").toLowerCase())){await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(txRef),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})});res.writeHead(302,{Location:"/?payment=failed"});return res.end();}else{res.writeHead(302,{Location:"/?payment=pending"});return res.end();}}res.writeHead(302,{Location:"/?payment=verified"});return res.end();
  }
- if(url.pathname==="/api/transfers/internal"&&req.method==="POST"){const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);const result=await rpc("aurapay_internal_transfer",{p_sender:user.id,p_recipient_email:String(b.recipientEmail||"").trim(),p_currency:cur,p_amount:amt,p_reference:ref("APT"),p_note:String(b.note||"").slice(0,140)});return send(res,201,result);}
+ if(url.pathname==="/api/transfers/internal"&&req.method==="POST"){await requireVerifiedKyc(user.id);const b=await body(req);const cur=currency(b.currency);const amt=amount(b.amount);const result=await rpc("aurapay_internal_transfer",{p_sender:user.id,p_recipient_email:String(b.recipientEmail||"").trim(),p_currency:cur,p_amount:amt,p_reference:ref("APT"),p_note:String(b.note||"").slice(0,140)});return send(res,201,result);}
  if(url.pathname==="/api/withdrawals"&&req.method==="POST"){
   const kyc=await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id)+"&select=status,verified_at");
   if(kyc?.[0]?.status!=="verified"||!kyc?.[0]?.verified_at)throw new HttpError(403,"Complete identity verification before requesting a bank payout.");
@@ -246,7 +251,7 @@ async function api(req,res,url){
  if(url.pathname==="/api/bills/billers"&&req.method==="GET"){const category=String(url.searchParams.get("category")||"").trim();if(!category)throw new HttpError(400,"Choose a bill category.");env("FLW_SECRET_KEY");const r=await fetch("https://api.flutterwave.com/v3/bills/"+encodeURIComponent(category)+"/billers?country=NG",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(15000)});const d=await r.json().catch(()=>({}));if(!r.ok||d.status==="error")throw new HttpError(502,"Billers are temporarily unavailable.");return send(res,200,{billers:d.data||[]});}
  if(url.pathname==="/api/bills/items"&&req.method==="GET"){const biller=String(url.searchParams.get("billerCode")||"").trim();if(!biller)throw new HttpError(400,"Choose a biller.");env("FLW_SECRET_KEY");const r=await fetch("https://api.flutterwave.com/v3/billers/"+encodeURIComponent(biller)+"/items",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(15000)});const d=await r.json().catch(()=>({}));if(!r.ok||d.status==="error")throw new HttpError(502,"Bill packages are temporarily unavailable.");return send(res,200,{items:d.data||[]});}
  if(url.pathname==="/api/bills/validate"&&req.method==="POST"){const b=await body(req);const item=String(b.itemCode||"").trim(),customer=String(b.customerId||"").trim(),category=String(b.category||"").toUpperCase();if(!item||!customer)throw new HttpError(400,"Choose a package and enter the customer number.");if(["AIRTIME","MOBILEDATA"].includes(category))return send(res,200,{valid:true,name:"Customer details accepted"});env("FLW_SECRET_KEY");const r=await fetch("https://api.flutterwave.com/v3/bill-items/"+encodeURIComponent(item)+"/validate?customer="+encodeURIComponent(customer),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(15000)});const d=await r.json().catch(()=>({}));if(!r.ok||d.status!=="success"||d.data?.response_code!=="00")throw new HttpError(400,d.data?.response_message||d.message||"The biller could not verify this customer number.");return send(res,200,{valid:true,name:d.data.name||"",customer:d.data.customer||customer,fee:d.data.fee||0,minimum:d.data.minimum||0,maximum:d.data.maximum||0});}
- if(url.pathname==="/api/bills"&&req.method==="POST"){const b=await body(req);const cur=currency(b.currency||"NGN");if(cur!=="NGN")throw new HttpError(400,"payment provider bill payment is currently configured for NGN.");const amt=amount(b.amount);const biller=String(b.billerCode||"").trim();const item=String(b.itemCode||"").trim();const customer=String(b.customerId||"").trim();const category=String(b.category||"utility").slice(0,80);if(!biller||!item||!customer)throw new HttpError(400,"Choose a biller and package, then enter the customer or meter number.");env("FLW_SECRET_KEY");const itemResp=await fetch("https://api.flutterwave.com/v3/billers/"+encodeURIComponent(biller)+"/items",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const itemData=await itemResp.json().catch(()=>({}));const itemInfo=(itemData.data||[]).find(x=>x.item_code===item);if(!itemResp.ok||!itemInfo)throw new HttpError(400,"The selected bill package is no longer available.");if(Number(itemInfo.amount)>0&&Math.abs(Number(itemInfo.amount)-amt)>0.001)throw new HttpError(400,"The amount must match the selected package price of NGN "+Number(itemInfo.amount).toLocaleString("en-NG")+".");if(!["AIRTIME","MOBILEDATA"].includes(category)){const vr=await fetch("https://api.flutterwave.com/v3/bill-items/"+encodeURIComponent(item)+"/validate?customer="+encodeURIComponent(customer),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const vd=await vr.json().catch(()=>({}));if(!vr.ok||vd.status!=="success"||vd.data?.response_code!=="00")throw new HttpError(400,vd.data?.response_message||"The biller could not verify this customer number.");}
+ if(url.pathname==="/api/bills"&&req.method==="POST"){await requireVerifiedKyc(user.id);const b=await body(req);const cur=currency(b.currency||"NGN");if(cur!=="NGN")throw new HttpError(400,"payment provider bill payment is currently configured for NGN.");const amt=amount(b.amount);const biller=String(b.billerCode||"").trim();const item=String(b.itemCode||"").trim();const customer=String(b.customerId||"").trim();const category=String(b.category||"utility").slice(0,80);if(!biller||!item||!customer)throw new HttpError(400,"Choose a biller and package, then enter the customer or meter number.");env("FLW_SECRET_KEY");const itemResp=await fetch("https://api.flutterwave.com/v3/billers/"+encodeURIComponent(biller)+"/items",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const itemData=await itemResp.json().catch(()=>({}));const itemInfo=(itemData.data||[]).find(x=>x.item_code===item);if(!itemResp.ok||!itemInfo)throw new HttpError(400,"The selected bill package is no longer available.");if(Number(itemInfo.amount)>0&&Math.abs(Number(itemInfo.amount)-amt)>0.001)throw new HttpError(400,"The amount must match the selected package price of NGN "+Number(itemInfo.amount).toLocaleString("en-NG")+".");if(!["AIRTIME","MOBILEDATA"].includes(category)){const vr=await fetch("https://api.flutterwave.com/v3/bill-items/"+encodeURIComponent(item)+"/validate?customer="+encodeURIComponent(customer),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const vd=await vr.json().catch(()=>({}));if(!vr.ok||vd.status!=="success"||vd.data?.response_code!=="00")throw new HttpError(400,vd.data?.response_message||"The biller could not verify this customer number.");}
  const reference=ref("APB");await rpc("aurapay_reserve_bill",{p_user:user.id,p_currency:cur,p_amount:amt,p_reference:reference,p_category:category,p_biller_code:biller,p_item_code:item,p_customer_id:customer});
  let pr,result;try{pr=await fetch("https://api.flutterwave.com/v3/billers/"+encodeURIComponent(biller)+"/items/"+encodeURIComponent(item)+"/payment",{method:"POST",headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY,"Content-Type":"application/json"},body:JSON.stringify({country:"NG",customer_id:customer,amount:amt,reference,callback_url:APP_URL+"/api/webhooks/flutterwave"}),signal:AbortSignal.timeout(20000)});}catch(e){await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",provider_response:{timeout:true}})}).catch(()=>{});return send(res,202,{ok:true,status:"pending",reference,message:"The biller response timed out. Your funds remain reserved while Aurapay checks the provider status. Do not submit again."});}
  result=await pr.json().catch(()=>({}));if(!pr.ok){if(pr.status>=500){await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",provider_response:result})});return send(res,202,{ok:true,status:"pending",reference,message:"The biller is still confirming the request. Your funds remain reserved."});}await rpc("aurapay_release_bill",{p_reference:reference,p_response:result});throw new HttpError(502,result.message||"The biller rejected the payment. Reserved funds have been released.");}
