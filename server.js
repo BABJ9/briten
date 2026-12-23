@@ -75,17 +75,18 @@ async function api(req,res,url){
 
  if(url.pathname==="/api/kyc/flutterwave/callback"&&req.method==="GET"){
   const reference=String(url.searchParams.get("reference")||url.searchParams.get("ref")||"");
-  if(!reference){res.writeHead(302,{Location:APP_URL+"/kyc?identity=pending"});return res.end();}
-  const checks=await db("aurapay_kyc_checks?provider_reference=eq."+encodeURIComponent(reference)+"&select=user_id,full_name,phone,id_type,status");
-  const check=checks?.[0];if(!check||check.status==="verified"){res.writeHead(302,{Location:APP_URL+"/kyc?identity="+(check?"verified":"pending")});return res.end();}
+  const callbackUserId=String(url.searchParams.get("user_id")||"");
+  const checks=callbackUserId?await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(callbackUserId)+"&provider=eq.flutterwave_bvn_consent&select=user_id,full_name,phone,id_type,status,provider_reference"):reference?await db("aurapay_kyc_checks?provider_reference=eq."+encodeURIComponent(reference)+"&select=user_id,full_name,phone,id_type,status,provider_reference"):[];
+  const check=checks?.[0];const consentReference=reference||String(check?.provider_reference||"");if(!check||!consentReference||check.status==="verified"){res.writeHead(302,{Location:APP_URL+"/kyc?identity="+(check?"verified":"pending")});return res.end();}
   try{
    env("FLW_SECRET_KEY");
    const vr=await fetch("https://api.flutterwave.com/v3/bvn/verifications/"+encodeURIComponent(reference),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY,Accept:"application/json"},signal:AbortSignal.timeout(18000)});
    const vd=await vr.json().catch(()=>({})),record=vd.data||{},bvn=record.bvn_data||record;
    const idNumber=String(bvn.bvn||"").replace(/\D/g,"");
-   const providerFirst=bvn.firstName||bvn.first_name||record.first_name||"",providerLast=bvn.surname||bvn.lastName||bvn.last_name||record.last_name||"";
    const [given,surname]=String(check.full_name||"").trim().split(/\s+/,2);
-   if(!vr.ok||vd.status!=="success"||idNumber.length!==11||cleanProviderName(given)!==cleanProviderName(providerFirst)||cleanProviderName(surname)!==cleanProviderName(providerLast))throw new Error("BVN consent or name matching could not be confirmed.");
+   const firstMatches=[record.first_name,bvn.firstName,bvn.first_name].some(x=>cleanProviderName(given)===cleanProviderName(x));
+   const lastMatches=[record.last_name,bvn.surname,bvn.lastName,bvn.last_name].some(x=>cleanProviderName(surname)===cleanProviderName(x));
+   if(!vr.ok||vd.status!=="success"||String(record.status||"").toUpperCase()!=="COMPLETED"||idNumber.length!==11||!firstMatches||!lastMatches)throw new Error("BVN consent or name matching could not be confirmed.");
    const authUserResponse=await fetch(SUPABASE_URL+"/auth/v1/admin/users/"+encodeURIComponent(check.user_id),{headers:{apikey:SUPABASE_SECRET_KEY,Authorization:"Bearer "+SUPABASE_SECRET_KEY},signal:AbortSignal.timeout(12000)});
    const authUser=await authUserResponse.json().catch(()=>({}));
    const account=await createPermanentNuban(check.user_id,{idType:"BVN",idNumber,email:authUser.email||"",firstName:given,lastName:surname,phone:check.phone||""});
@@ -191,7 +192,7 @@ async function api(req,res,url){
   const now=new Date().toISOString();
   await db("aurapay_kyc_checks?on_conflict=user_id",{method:"POST",headers:{Prefer:"resolution=merge-duplicates,return=minimal"},body:JSON.stringify({user_id:user.id,status:"pending",provider:idType==="BVN"?"flutterwave_bvn_consent":"flutterwave_nin_account",provider_reference:null,full_name:firstName+" "+lastName,phone,id_type:idType.toLowerCase(),id_last4:idNumber.slice(-4),submitted_at:now,verified_at:null,review_note:null,updated_at:now})});
   if(idType==="BVN"){
-   const response=await fetch("https://api.flutterwave.com/v3/bvn/verifications",{method:"POST",headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify({bvn:idNumber,firstname:firstName,lastname:lastName,redirect_url:APP_URL+"/api/kyc/flutterwave/callback"}),signal:AbortSignal.timeout(18000)});
+   const response=await fetch("https://api.flutterwave.com/v3/bvn/verifications",{method:"POST",headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify({bvn:idNumber,firstname:firstName,lastname:lastName,redirect_url:APP_URL+"/api/kyc/flutterwave/callback?user_id="+encodeURIComponent(user.id)}),signal:AbortSignal.timeout(18000)});
    const result=await response.json().catch(()=>({}));
    if(!response.ok||result.status!=="success"||!result.data?.reference)throw new HttpError(422,result.message||"Flutterwave could not start BVN consent. Please retry.");
    await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({provider_reference:String(result.data.reference),updated_at:new Date().toISOString()})});
