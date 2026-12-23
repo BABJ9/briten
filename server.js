@@ -147,8 +147,8 @@ async function api(req,res,url){
    const planCode=String(b.package||"").trim();if(!planCode)throw new HttpError(400,"Choose a data bundle plan.");
    const plans=await clubKonnectGet("APIDatabundlePlansV3.asp");
    const walk=(v)=>{if(!v||typeof v!=="object")return [];if(Array.isArray(v))return v.flatMap(walk);return [v,...Object.values(v).flatMap(walk)];};
-   const plan=walk(plans).find(x=>String(x.product_code??x.ProductCode??x.code??x.DataPlan??x.dataplan??"")===planCode);
-   const rawPrice=plan&&(plan.amount??plan.price??plan.selling_price??plan.sellingPrice??plan.Amount??plan.cost);
+   const plan=walk(plans).find(x=>String(x.product_code??x.ProductCode??x.PRODUCT_CODE??x.code??x.DataPlan??x.dataplan??"")===planCode);
+   const rawPrice=plan&&(plan.amount??plan.price??plan.selling_price??plan.sellingPrice??plan.Amount??plan.cost??plan.PRODUCT_AMOUNT??plan.PRODUCT_PRICE??plan.PRICE);
    dataPlanAmount=Number(String(rawPrice??"").replace(/[^0-9.]/g,""));
    if(!Number.isFinite(dataPlanAmount)||dataPlanAmount<=0)throw new HttpError(422,"The provider did not return a valid price for this data plan. Refresh plans and try again.");
   }
