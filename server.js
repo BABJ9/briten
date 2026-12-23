@@ -114,9 +114,10 @@ async function api(req,res,url){
 
  if(url.pathname==="/api/clubkonnect/catalog"&&req.method==="GET"){
   const type=String(url.searchParams.get("type")||"").toLowerCase();
-  const map={airtime:"APIAirtimeNetworkV2.asp",cable:"APICableTVTypeV2.asp",electricity:"APIElectricityDiscosV1.asp"};
-  if(!map[type])throw new HttpError(400,"Choose airtime, cable or electricity.");
+  const map={airtime:"APIAirtimeNetworkV2.asp",data:"APIDatabundleNetworkV1.asp",cable:"APICableTVTypeV2.asp",electricity:"APIElectricityDiscosV1.asp"};
+  if(!map[type])throw new HttpError(400,"Choose airtime, data, cable or electricity.");
   const data=await clubKonnectGet(map[type]);
+  if(type==="data"){const plans=await clubKonnectGet("APIDatabundlePlansV3.asp");return send(res,200,{provider:"clubkonnect",type,networks:data,plans});}
   return send(res,200,{provider:"clubkonnect",type,data});
  }
  if(url.pathname==="/api/clubkonnect/cable-packages"&&req.method==="GET"){
@@ -137,16 +138,28 @@ async function api(req,res,url){
  if(url.pathname==="/api/clubkonnect/purchase"&&req.method==="POST"){
   await requireVerifiedKyc(user.id);
   const b=await body(req),type=String(b.type||"").toLowerCase(),provider=String(b.provider||""),customer=String(b.customerId||"").trim(),phone=String(b.phone||"").trim(),amt=type==="airtime"||type==="electricity"?amount(b.amount):0;
-  if(!["airtime","cable","electricity"].includes(type))throw new HttpError(400,"Supported ClubKonnect purchases are airtime, cable TV and electricity.");
+  if(!["airtime","data","cable","electricity"].includes(type))throw new HttpError(400,"Choose a supported ClubKonnect service.");
   if(!customer||!provider)throw new HttpError(400,"Select a provider and enter the customer number.");
-  if(type==="airtime"&&(!/^0\d{10}$/.test(customer)||amt<50||amt>200000))throw new HttpError(400,"Enter a valid Nigerian mobile number and airtime amount (₦50–₦200,000).");
+  if((type==="airtime"||type==="data")&&!/^0\d{10}$/.test(customer))throw new HttpError(400,"Enter a valid 11-digit Nigerian mobile number.");
+  if(type==="airtime"&&(amt<50||amt>200000))throw new HttpError(400,"Airtime amount must be between ₦50 and ₦200,000.");
+  let dataPlanAmount=0;
+  if(type==="data"){
+   const planCode=String(b.package||"").trim();if(!planCode)throw new HttpError(400,"Choose a data bundle plan.");
+   const plans=await clubKonnectGet("APIDatabundlePlansV3.asp");
+   const walk=(v)=>{if(!v||typeof v!=="object")return [];if(Array.isArray(v))return v.flatMap(walk);return [v,...Object.values(v).flatMap(walk)];};
+   const plan=walk(plans).find(x=>String(x.product_code??x.ProductCode??x.code??x.DataPlan??x.dataplan??"")===planCode);
+   const rawPrice=plan&&(plan.amount??plan.price??plan.selling_price??plan.sellingPrice??plan.Amount??plan.cost);
+   dataPlanAmount=Number(String(rawPrice??"").replace(/[^0-9.]/g,""));
+   if(!Number.isFinite(dataPlanAmount)||dataPlanAmount<=0)throw new HttpError(422,"The provider did not return a valid price for this data plan. Refresh plans and try again.");
+  }
   if(type==="electricity"&&(!amt||!b.meterType))throw new HttpError(400,"Select meter type and enter a valid amount.");
   if(type==="cable"&&(!b.package||!phone))throw new HttpError(400,"Select a cable package and enter a contact phone number.");
-  const purchaseAmount=type==="cable"?amount(b.amount):amt;
+  const purchaseAmount=type==="cable"?amount(b.amount):type==="data"?dataPlanAmount:amt;
   const requestId=ref("CK").replace(/[^A-Za-z0-9]/g,"").slice(0,32),reference=ref("APCK");
   await rpc("aurapay_reserve_bill",{p_user:user.id,p_currency:"NGN",p_amount:purchaseAmount,p_reference:reference,p_category:type,p_biller_code:provider,p_item_code:String(b.package||b.meterType||""),p_customer_id:customer});
   let endpoint,params;
   if(type==="airtime"){endpoint="APIAirtimeV1.asp";params={MobileNetwork:provider,Amount:amt,MobileNumber:customer,RequestID:requestId,CallBackURL:APP_URL+"/api/clubkonnect/callback"};}
+  if(type==="data"){endpoint="APIDatabundleV1.asp";params={MobileNetwork:provider,DataPlan:String(b.package),MobileNumber:customer,RequestID:requestId,CallBackURL:APP_URL+"/api/clubkonnect/callback"};}
   if(type==="cable"){endpoint="APICableTVV1.asp";params={CableTV:provider,Package:String(b.package),SmartCardNo:customer,PhoneNo:phone,RequestID:requestId,CallBackURL:APP_URL+"/api/clubkonnect/callback"};}
   if(type==="electricity"){endpoint="APIElectricityV1.asp";params={ElectricCompany:provider,MeterType:String(b.meterType),MeterNo:customer,Amount:amt,PhoneNo:phone,RequestID:requestId,CallBackURL:APP_URL+"/api/clubkonnect/callback"};}
   let result;
