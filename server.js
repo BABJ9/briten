@@ -196,6 +196,16 @@ async function api(req,res,url){
    const result=await response.json().catch(()=>({}));
    if(!response.ok||result.status!=="success"||!result.data?.reference)throw new HttpError(422,result.message||"Flutterwave could not start BVN consent. Please retry.");
    await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({provider_reference:String(result.data.reference),updated_at:new Date().toISOString()})});
+   if(!result.data.url){
+    const vr=await fetch("https://api.flutterwave.com/v3/bvn/verifications/"+encodeURIComponent(String(result.data.reference)),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY,Accept:"application/json"},signal:AbortSignal.timeout(18000)});
+    const vd=await vr.json().catch(()=>({})),record=vd.data||{},bvn=record.bvn_data||record,id=String(bvn.bvn||"").replace(/\\D/g,"");
+    const firstMatches=[record.first_name,bvn.firstName,bvn.first_name].some(x=>cleanProviderName(firstName)===cleanProviderName(x));
+    const lastMatches=[record.last_name,bvn.surname,bvn.lastName,bvn.last_name].some(x=>cleanProviderName(lastName)===cleanProviderName(x));
+    if(!vr.ok||vd.status!=="success"||String(record.status||"").toUpperCase()!=="COMPLETED"||id.length!==11||!firstMatches||!lastMatches)throw new HttpError(422,"Flutterwave found an existing consent request but could not confirm the BVN details. Please retry or contact support.");
+    const nuban=await createPermanentNuban(user.id,{idType:"BVN",idNumber:id,email:user.email,firstName,lastName,phone});const verifiedAt=new Date().toISOString();
+    await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"verified",provider:"flutterwave_bvn_consent",verified_at:verifiedAt,review_note:null,updated_at:verifiedAt})});
+    return send(res,200,{ok:true,kyc:{status:"verified",verified_at:verifiedAt,id_type:"bvn",id_last4:id.slice(-4)},nuban});
+   }
    return send(res,200,{ok:true,status:"pending",consentUrl:result.data.url,reference:result.data.reference,message:"Continue to the secure consent page to approve BVN verification."});
   }
   const existing=await db("aurapay_accounts?user_id=eq."+encodeURIComponent(user.id)+"&asset=eq.NGN&account_type=eq.permanent&select=account_number,account_name,bank_name");
