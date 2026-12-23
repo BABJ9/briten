@@ -38,24 +38,61 @@ function ref(prefix){return prefix+"_"+Date.now().toString(36)+"_"+crypto.random
 function amount(v){const n=Number(v);if(!Number.isFinite(n)||n<=0||n>100000000||Math.abs(Math.round(n*100)-n*100)>1e-7)throw new HttpError(400,"Enter a valid amount with up to 2 decimal places.");return n;}
 function currency(v){const c=String(v||"NGN").toUpperCase();if(!CURRENCIES.includes(c))throw new HttpError(400,"That currency is not enabled.");return c;} 
 async function reconcileBill(reference,providerTxRef=""){
- const orders=await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference)+"&select=reference,user_id,currency,amount,customer_id,status,provider_reference");
+ const orders=await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference)+"&select=reference,user_id,currency,amount,customer_id,status,provider_reference,provider_response");
  const order=orders?.[0];if(!order)return "not_found";if(order.status==="successful"||order.status==="failed")return order.status;
+ if(String(order.provider_reference||"").startsWith("CK:")){
+  const requestId=String(order.provider_reference).slice(3);
+  try{const result=await clubKonnectGet("APIQueryV1.asp",{RequestID:requestId});const status=String(result.status||result.orderstatus||"").toUpperCase();
+   if(status==="ORDER_COMPLETED"||String(result.statuscode)==="200"){await rpc("aurapay_settle_bill",{p_reference:reference,p_provider_reference:String(result.orderid||requestId),p_response:result});return "successful";}
+   if(["ORDER_FAILED","ORDER_CANCELLED","ORDER_REVERSED"].includes(status)||String(result.statuscode)==="300"){await rpc("aurapay_release_bill",{p_reference:reference,p_response:result});return "failed";}
+  }catch{}
+  return "pending";
+ }
  const txRef=providerTxRef||order.provider_reference||"";
  if(txRef){const sr=await fetch("https://api.flutterwave.com/v3/bills/"+encodeURIComponent(txRef)+"?verbose=1",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const sd=await sr.json().catch(()=>({}));if(!sr.ok||sd.status!=="success"||sd.data?.tx_ref!==txRef)return "pending";}
  const hr=await fetch("https://api.flutterwave.com/v3/bills/history?reference="+encodeURIComponent(reference)+"&country=NG",{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});
  const hd=await hr.json().catch(()=>({}));if(!hr.ok||hd.status!=="success")return "pending";
- const match=(hd.data||[]).find(x=>x.customer_reference===reference||(!reference&&x.tx_ref===txRef));
- if(!match)return "pending";
+ const match=(hd.data||[]).find(x=>x.customer_reference===reference||(!reference&&x.tx_ref===txRef));if(!match)return "pending";
  const status=String(match.status||"").toLowerCase();
- if(status==="successful"&&String(match.currency||"NGN")==="NGN"&&Math.abs(Number(match.amount)-Number(order.amount))<0.01&&(!txRef||match.tx_ref===txRef)){
-  await rpc("aurapay_settle_bill",{p_reference:reference,p_provider_reference:String(match.tx_ref||txRef),p_response:match});return "successful";
- }
+ if(status==="successful"&&String(match.currency||"NGN")==="NGN"&&Math.abs(Number(match.amount)-Number(order.amount))<0.01&&(!txRef||match.tx_ref===txRef)){await rpc("aurapay_settle_bill",{p_reference:reference,p_provider_reference:String(match.tx_ref||txRef),p_response:match});return "successful";}
  if(status==="failed"||status==="reversed"){await rpc("aurapay_release_bill",{p_reference:reference,p_response:match});return status;}
  return "pending";
 }
 
+async function clubKonnectGet(endpoint,params={}){
+ env("CLUBKONNECT_USERID","CLUBKONNECT_API_KEY");
+ const u=new URL("https://www.nellobytesystems.com/"+endpoint);
+ for(const [k,v] of Object.entries({UserID:process.env.CLUBKONNECT_USERID,APIKey:process.env.CLUBKONNECT_API_KEY,...params}))if(v!==undefined&&v!==null&&String(v)!=="")u.searchParams.set(k,String(v));
+ let r,d;try{r=await fetch(u,{headers:{Accept:"application/json"},signal:AbortSignal.timeout(18000)});d=await r.json().catch(()=>({}));}catch{throw new HttpError(502,"Bill provider is temporarily unreachable.");}
+ if(!r.ok||String(d.status||"").toUpperCase()==="ERROR"||String(d.statuscode||"").toUpperCase()==="INVALID_CREDENTIALS")throw new HttpError(502,d.message||d.status||"Bill provider rejected the request.");
+ return d;
+}
+function cleanProviderName(v){return String(v||"").normalize("NFKD").replace(/[^a-z0-9]/gi,"").toLowerCase();}
+
 async function api(req,res,url){
  if(url.pathname==="/api/health"&&req.method==="GET")return send(res,200,{ok:true,app:"Aurapay-bm",status:"ready",configured:{supabase:Boolean(SUPABASE_URL&&SUPABASE_PUBLISHABLE_KEY&&SUPABASE_SECRET_KEY),identity:Boolean(process.env.FLW_SECRET_KEY),payments:Boolean(process.env.FLW_SECRET_KEY&&process.env.FLW_SECRET_HASH),currencies:CURRENCIES}});
+
+ if(url.pathname==="/api/kyc/flutterwave/callback"&&req.method==="GET"){
+  const reference=String(url.searchParams.get("reference")||url.searchParams.get("ref")||"");
+  if(!reference){res.writeHead(302,{Location:APP_URL+"/kyc?identity=pending"});return res.end();}
+  const checks=await db("aurapay_kyc_checks?provider_reference=eq."+encodeURIComponent(reference)+"&select=user_id,full_name,phone,id_type,status");
+  const check=checks?.[0];if(!check||check.status==="verified"){res.writeHead(302,{Location:APP_URL+"/kyc?identity="+(check?"verified":"pending")});return res.end();}
+  try{
+   env("FLW_SECRET_KEY");
+   const vr=await fetch("https://api.flutterwave.com/v3/bvn/verifications/"+encodeURIComponent(reference),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY,Accept:"application/json"},signal:AbortSignal.timeout(18000)});
+   const vd=await vr.json().catch(()=>({})),record=vd.data||{},bvn=record.bvn_data||record;
+   const idNumber=String(bvn.bvn||"").replace(/\D/g,"");
+   const providerFirst=bvn.firstName||bvn.first_name||record.first_name||"",providerLast=bvn.surname||bvn.lastName||bvn.last_name||record.last_name||"";
+   const [given,surname]=String(check.full_name||"").trim().split(/\s+/,2);
+   if(!vr.ok||vd.status!=="success"||idNumber.length!==11||cleanProviderName(given)!==cleanProviderName(providerFirst)||cleanProviderName(surname)!==cleanProviderName(providerLast))throw new Error("BVN consent or name matching could not be confirmed.");
+   const emailRows=await db("profiles?select=id,email&id=eq."+encodeURIComponent(check.user_id)).catch(()=>[]);
+   const account=await createPermanentNuban(check.user_id,{idType:"BVN",idNumber,email:emailRows?.[0]?.email||"",firstName:given,lastName:surname,phone:check.phone||""});
+   const now=new Date().toISOString();
+   await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(check.user_id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"verified",provider:"flutterwave_bvn_consent",verified_at:now,review_note:null,updated_at:now})});
+   res.writeHead(302,{Location:APP_URL+"/kyc?identity=verified"});return res.end();
+  }catch(e){await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(check.user_id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",review_note:"BVN consent or matching could not be confirmed. Please retry.",updated_at:new Date().toISOString()})}).catch(()=>{});res.writeHead(302,{Location:APP_URL+"/kyc?identity=pending"});return res.end();}
+ }
+
  if(url.pathname==="/api/webhooks/flutterwave"&&req.method==="POST"){if(!verifyWebhookSignature(req.headers))throw new HttpError(401,"Invalid webhook signature.");const payload=await body(req);const txId=payload.data?.id;if(txId&&payload.event==="charge.completed"){const tx=await verifyTransaction(String(txId));const txRef=tx.tx_ref;const rows=await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(txRef)+"&select=reference,amount,currency,status");const d=rows?.[0];if(d&&d.status==="pending"){if(tx.status==="successful"){assertVerifiedPayment(tx,{txRef,amountMinor:Math.round(Number(d.amount)*100),currency:d.currency});await rpc("aurapay_credit_deposit",{p_reference:txRef,p_provider_transaction_id:String(txId)});}else if(["failed","cancelled"].includes(String(tx.status||"").toLowerCase())){await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(txRef),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})});}}else if(!d&&tx.status==="successful"&&tx.currency==="NGN"){const accountRows=await db("aurapay_accounts?provider=eq.primary_payments&provider_account_id=eq."+encodeURIComponent(txRef)+"&asset=eq.NGN&select=user_id,account_number");const account=accountRows?.[0];if(account){assertVerifiedPayment(tx,{txRef,amountMinor:1,currency:"NGN"});const depositRef="VAD_"+String(txId);await rpc("aurapay_credit_virtual_account_deposit",{p_user_id:account.user_id,p_reference:depositRef,p_amount:Number(tx.amount),p_currency:"NGN",p_provider_transaction_id:String(txId),p_originator_name:String(payload.meta_data?.originatorname||""),p_originator_bank:String(payload.meta_data?.bankname||"")});}}}const transferPayload=payload.data||payload.transfer||{};if((payload.event==="transfer.completed"||payload["event.type"]==="Transfer")&&transferPayload.id&&transferPayload.reference){const found=await db("aurapay_transfers?reference=eq."+encodeURIComponent(String(transferPayload.reference))+"&select=reference,status,provider_transfer_id,amount_ngn,recipient_account_number,recipient_bank_code");const order=found?.[0];if(order&&order.status==="processing"){const vr=await fetch("https://api.flutterwave.com/v3/transfers/"+encodeURIComponent(String(transferPayload.id)),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const vd=await vr.json().catch(()=>({}));const t=vd.data;if(vr.ok&&t&&t.reference===order.reference&&t.currency==="NGN"&&String(t.account_number)===order.recipient_account_number&&String(t.bank_code)===order.recipient_bank_code&&Number(t.amount)>=Number(order.amount_ngn)&&["SUCCESSFUL","SUCCESS","FAILED","REVERSED"].includes(String(t.status).toUpperCase())){await rpc("aurapay_settle_bank_transfer_v2",{p_reference:order.reference,p_status:String(t.status).toUpperCase(),p_provider_reference:String(t.reference),p_note:t.complete_message||"payment provider webhook verified"});}}}const billTx=String(payload.data?.tx_ref||"");if(billTx){const billRows=await db("aurapay_bill_orders?provider_reference=eq."+encodeURIComponent(billTx)+"&select=reference,status");const bill=billRows?.[0];if(bill&&bill.status==="pending")await reconcileBill(bill.reference,billTx);}return send(res,200,{received:true});}
 
  if(url.pathname.startsWith("/api/v1/")&&req.method==="GET"){
@@ -66,10 +103,96 @@ async function api(req,res,url){
   throw new HttpError(404,"Developer API endpoint not found.");
  }
  const user=await userFrom(req);
+
+ if(url.pathname==="/api/clubkonnect/catalog"&&req.method==="GET"){
+  const type=String(url.searchParams.get("type")||"").toLowerCase();
+  const map={airtime:"APIAirtimeNetworkV2.asp",cable:"APICableTVTypeV2.asp",electricity:"APIElectricityDiscosV1.asp"};
+  if(!map[type])throw new HttpError(400,"Choose airtime, cable or electricity.");
+  const data=await clubKonnectGet(map[type]);
+  return send(res,200,{provider:"clubkonnect",type,data});
+ }
+ if(url.pathname==="/api/clubkonnect/cable-packages"&&req.method==="GET"){
+  const data=await clubKonnectGet("APICableTVPackagesV2.asp");
+  return send(res,200,{provider:"clubkonnect",data});
+ }
+ if(url.pathname==="/api/clubkonnect/verify"&&req.method==="POST"){
+  const b=await body(req),type=String(b.type||"").toLowerCase();
+  let endpoint,params;
+  if(type==="cable"){endpoint="APIVerifyCableTVV1.asp";params={CableTV:String(b.provider||""),SmartCardNo:String(b.customerId||"")};}
+  else if(type==="electricity"){endpoint="APIVerifyElectricityV1.asp";params={ElectricCompany:String(b.provider||""),MeterNo:String(b.customerId||""),MeterType:String(b.meterType||"01")};}
+  else throw new HttpError(400,"Only cable and electricity account validation are supported.");
+  if(!params[ type==="cable"?"CableTV":"ElectricCompany"]||!params.SmartCardNo&&!params.MeterNo)throw new HttpError(400,"Enter the service and customer number.");
+  const result=await clubKonnectGet(endpoint,params),name=String(result.customer_name||"");
+  if(!name||/^INVALID_/i.test(name))throw new HttpError(400,"The provider could not verify this customer or meter number.");
+  return send(res,200,{valid:true,customerName:name,data:result});
+ }
+ if(url.pathname==="/api/clubkonnect/purchase"&&req.method==="POST"){
+  const b=await body(req),type=String(b.type||"").toLowerCase(),provider=String(b.provider||""),customer=String(b.customerId||"").trim(),phone=String(b.phone||"").trim(),amt=type==="airtime"||type==="electricity"?amount(b.amount):0;
+  if(!["airtime","cable","electricity"].includes(type))throw new HttpError(400,"Supported ClubKonnect purchases are airtime, cable TV and electricity.");
+  if(!customer||!provider)throw new HttpError(400,"Select a provider and enter the customer number.");
+  if(type==="airtime"&&(!/^0\d{10}$/.test(customer)||amt<50||amt>200000))throw new HttpError(400,"Enter a valid Nigerian mobile number and airtime amount (₦50–₦200,000).");
+  if(type==="electricity"&&(!amt||!b.meterType))throw new HttpError(400,"Select meter type and enter a valid amount.");
+  if(type==="cable"&&(!b.package||!phone))throw new HttpError(400,"Select a cable package and enter a contact phone number.");
+  const purchaseAmount=type==="cable"?amount(b.amount):amt;
+  const requestId=ref("CK").replace(/[^A-Za-z0-9]/g,"").slice(0,32),reference=ref("APCK");
+  await rpc("aurapay_reserve_bill",{p_user:user.id,p_currency:"NGN",p_amount:purchaseAmount,p_reference:reference,p_category:type,p_biller_code:provider,p_item_code:String(b.package||b.meterType||""),p_customer_id:customer});
+  let endpoint,params;
+  if(type==="airtime"){endpoint="APIAirtimeV1.asp";params={MobileNetwork:provider,Amount:amt,MobileNumber:customer,RequestID:requestId,CallBackURL:APP_URL+"/api/clubkonnect/callback"};}
+  if(type==="cable"){endpoint="APICableTVV1.asp";params={CableTV:provider,Package:String(b.package),SmartCardNo:customer,PhoneNo:phone,RequestID:requestId,CallBackURL:APP_URL+"/api/clubkonnect/callback"};}
+  if(type==="electricity"){endpoint="APIElectricityV1.asp";params={ElectricCompany:provider,MeterType:String(b.meterType),MeterNo:customer,Amount:amt,PhoneNo:phone,RequestID:requestId,CallBackURL:APP_URL+"/api/clubkonnect/callback"};}
+  let result;
+  try{result=await clubKonnectGet(endpoint,params);}catch(e){await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",provider_reference:"CK:"+requestId,provider_response:{provider:"clubkonnect",request_id:requestId,uncertain:true}})}).catch(()=>{});return send(res,202,{ok:true,reference,status:"pending",message:"Provider response is delayed. Your funds remain reserved while Aurapay checks the request."});}
+  const st=String(result.status||"").toUpperCase();
+  if(!["100","200"].includes(String(result.statuscode||""))&&!["ORDER_RECEIVED","ORDER_COMPLETED","ORDER_PROCESSING"].includes(st)){
+   await rpc("aurapay_release_bill",{p_reference:reference,p_response:result});
+   throw new HttpError(502,result.status||"ClubKonnect rejected the purchase.");
+  }
+  await db("aurapay_bill_orders?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",provider_reference:"CK:"+requestId,provider_response:{provider:"clubkonnect",request_id:requestId,order_id:String(result.orderid||""),response:result}})});
+  return send(res,202,{ok:true,reference,status:"pending",message:"Your purchase was accepted and is awaiting provider confirmation."});
+ }
+ if(url.pathname==="/api/clubkonnect/callback"&&req.method==="GET"){
+  const requestId=String(url.searchParams.get("requestid")||"");
+  if(requestId){const rows=await db("aurapay_bill_orders?provider_reference=eq."+encodeURIComponent("CK:"+requestId)+"&select=reference,status");if(rows?.[0]?.status==="pending")await reconcileBill(rows[0].reference);}
+  return send(res,200,{received:true});
+ }
+
  if(url.pathname==="/api/developer/keys"&&req.method==="GET"){const keys=await db("aurapay_developer_api_keys?user_id=eq."+encodeURIComponent(user.id)+"&select=id,name,key_prefix,scopes,created_at,last_used_at,expires_at,revoked_at&order=created_at.desc");return send(res,200,{keys});}
  if(url.pathname==="/api/developer/keys"&&req.method==="POST"){const b=await body(req);const name=String(b.name||"").trim().slice(0,80);if(name.length<2)throw new HttpError(400,"Give this API key a name.");const allowed=["wallet:read","transactions:read"];const scopes=Array.isArray(b.scopes)?[...new Set(b.scopes.filter(x=>allowed.includes(x)))]:allowed;if(!scopes.length)throw new HttpError(400,"Select at least one API permission.");const secret="ap_live_"+crypto.randomBytes(32).toString("base64url");const hash=crypto.createHash("sha256").update(secret).digest("hex");const expiresAt=new Date(Date.now()+365*86400000).toISOString();const created=await db("aurapay_developer_api_keys",{method:"POST",headers:{Prefer:"return=representation"},body:JSON.stringify({user_id:user.id,name,key_prefix:secret.slice(0,18),key_hash:hash,scopes,expires_at:expiresAt})});return send(res,201,{key:secret,record:created?.[0]||null,message:"Copy this key now. It will not be shown again."});}
  const revokeKey=url.pathname.match(/^\/api\/developer\/keys\/([0-9a-f-]{36})$/i);if(revokeKey&&req.method==="DELETE"){const rows=await db("aurapay_developer_api_keys?id=eq."+revokeKey[1]+"&user_id=eq."+encodeURIComponent(user.id)+"&select=id");if(!rows?.length)throw new HttpError(404,"API key not found.");await db("aurapay_developer_api_keys?id=eq."+revokeKey[1]+"&user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({revoked_at:new Date().toISOString()})});return send(res,200,{ok:true});}
- if(url.pathname==="/api/kyc/submit"&&req.method==="POST"){env("FLW_SECRET_KEY");const current=await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id)+"&select=status,verified_at");if(current?.[0]?.status==="verified"&&current?.[0]?.verified_at){const accounts=await db("aurapay_accounts?user_id=eq."+encodeURIComponent(user.id)+"&asset=eq.NGN&account_type=eq.permanent&select=account_number,account_name,bank_name");return send(res,200,{ok:true,alreadyVerified:true,kyc:current[0],nuban:accounts?.[0]||null});}const b=await body(req),idType=String(b.idType||"").toUpperCase(),idNumber=String(b.idNumber||"").replace(/\D/g,""),firstName=String(b.firstName||"").trim(),lastName=String(b.lastName||"").trim(),phone=String(b.phone||"").trim();if(!b.consent)throw new HttpError(400,"Please confirm consent before checking your NIN or BVN.");if(!["NIN","BVN"].includes(idType)||idNumber.length!==11)throw new HttpError(400,"Enter a valid 11-digit NIN or BVN.");if(firstName.length<2||lastName.length<2)throw new HttpError(400,"Enter your first and last name as shown on your identity record.");const now=new Date().toISOString();await db("aurapay_kyc_checks?on_conflict=user_id",{method:"POST",headers:{Prefer:"resolution=merge-duplicates,return=minimal"},body:JSON.stringify({user_id:user.id,status:"pending",provider:"flutterwave",full_name:firstName+" "+lastName,phone,id_type:idType.toLowerCase(),id_last4:idNumber.slice(-4),submitted_at:now,review_note:null,updated_at:now})});try{const nuban=await createPermanentNuban(user.id,{idType,idNumber,email:user.email,firstName,lastName,phone});const verifiedAt=new Date().toISOString();await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"verified",provider:"flutterwave",provider_reference:String(nuban.provider_account_id||""),verified_at:verifiedAt,review_note:null,updated_at:verifiedAt})});return send(res,200,{ok:true,kyc:{status:"verified",verified_at:verifiedAt,id_type:idType.toLowerCase(),id_last4:idNumber.slice(-4)},nuban});}catch(error){await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",provider:"flutterwave",review_note:"Identity or permanent account could not be confirmed. Please check your details and retry.",updated_at:new Date().toISOString()})}).catch(()=>{});throw error;}}if(url.pathname==="/api/kyc/status"&&req.method==="GET"){const rows=await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id)+"&select=status,verified_at,review_note,id_type,id_last4,submitted_at,provider");const accounts=await db("aurapay_accounts?user_id=eq."+encodeURIComponent(user.id)+"&asset=eq.NGN&account_type=eq.permanent&select=account_number,account_name,bank_name");return send(res,200,{kyc:rows?.[0]||{status:"pending"},nuban:accounts?.[0]||null});}if(url.pathname==="/api/me"&&req.method==="GET"){
+
+ if(url.pathname==="/api/kyc/submit"&&req.method==="POST"){
+  env("FLW_SECRET_KEY");
+  const current=await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id)+"&select=status,verified_at");
+  if(current?.[0]?.status==="verified"&&current?.[0]?.verified_at){
+   const accounts=await db("aurapay_accounts?user_id=eq."+encodeURIComponent(user.id)+"&asset=eq.NGN&account_type=eq.permanent&select=account_number,account_name,bank_name");
+   return send(res,200,{ok:true,alreadyVerified:true,kyc:current[0],nuban:accounts?.[0]||null});
+  }
+  const b=await body(req),idType=String(b.idType||"").toUpperCase(),idNumber=String(b.idNumber||"").replace(/\D/g,""),firstName=String(b.firstName||"").trim(),lastName=String(b.lastName||"").trim(),phone=String(b.phone||"").trim();
+  if(!b.consent)throw new HttpError(400,"Please confirm consent before checking your NIN or BVN.");
+  if(!["NIN","BVN"].includes(idType)||idNumber.length!==11)throw new HttpError(400,"Enter a valid 11-digit NIN or BVN.");
+  if(firstName.length<2||lastName.length<2)throw new HttpError(400,"Enter your first and last name as shown on your identity record.");
+  const now=new Date().toISOString();
+  await db("aurapay_kyc_checks?on_conflict=user_id",{method:"POST",headers:{Prefer:"resolution=merge-duplicates,return=minimal"},body:JSON.stringify({user_id:user.id,status:"pending",provider:idType==="BVN"?"flutterwave_bvn_consent":"flutterwave_nin_account",provider_reference:null,full_name:firstName+" "+lastName,phone,id_type:idType.toLowerCase(),id_last4:idNumber.slice(-4),submitted_at:now,verified_at:null,review_note:null,updated_at:now})});
+  if(idType==="BVN"){
+   const response=await fetch("https://api.flutterwave.com/v3/bvn/verifications",{method:"POST",headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify({bvn:idNumber,firstname:firstName,lastname:lastName,redirect_url:APP_URL+"/api/kyc/flutterwave/callback"}),signal:AbortSignal.timeout(18000)});
+   const result=await response.json().catch(()=>({}));
+   if(!response.ok||result.status!=="success"||!result.data?.reference)throw new HttpError(422,result.message||"Flutterwave could not start BVN consent. Please retry.");
+   await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({provider_reference:String(result.data.reference),updated_at:new Date().toISOString()})});
+   return send(res,200,{ok:true,status:"pending",consentUrl:result.data.url,reference:result.data.reference,message:"Continue to the secure consent page to approve BVN verification."});
+  }
+  const existing=await db("aurapay_accounts?user_id=eq."+encodeURIComponent(user.id)+"&asset=eq.NGN&account_type=eq.permanent&select=account_number,account_name,bank_name");
+  if(existing?.[0]?.account_number)throw new HttpError(409,"A permanent account already exists. Contact support to reconcile the earlier account before repeating identity verification.");
+  try{
+   const nuban=await createPermanentNuban(user.id,{idType,idNumber,email:user.email,firstName,lastName,phone});
+   const verifiedAt=new Date().toISOString();
+   await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"verified",provider:"flutterwave_nin_account",provider_reference:String(nuban.provider_account_id||""),verified_at:verifiedAt,review_note:null,updated_at:verifiedAt})});
+   return send(res,200,{ok:true,kyc:{status:"verified",verified_at:verifiedAt,id_type:"nin",id_last4:idNumber.slice(-4)},nuban});
+  }catch(error){
+   await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",review_note:"Flutterwave could not issue the permanent account. Please check the details and retry.",updated_at:new Date().toISOString()})}).catch(()=>{});
+   throw error;
+  }
+ }
+ if(url.pathname==="/api/kyc/status"&&req.method==="GET"){const rows=await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(user.id)+"&select=status,verified_at,review_note,id_type,id_last4,submitted_at,provider");const accounts=await db("aurapay_accounts?user_id=eq."+encodeURIComponent(user.id)+"&asset=eq.NGN&account_type=eq.permanent&select=account_number,account_name,bank_name");return send(res,200,{kyc:rows?.[0]||{status:"pending"},nuban:accounts?.[0]||null});}if(url.pathname==="/api/me"&&req.method==="GET"){
   const id=encodeURIComponent(user.id);
   await db("aurapay_wallet_balances?on_conflict=user_id,currency",{method:"POST",headers:{Prefer:"resolution=ignore-duplicates,return=minimal"},body:JSON.stringify(CURRENCIES.map(currency=>({user_id:user.id,currency})))});
   const [wallets,ledger,deposits,withdrawals,transfers,bankTransfers,billOrders,profile,kyc,accounts]=await Promise.all([
