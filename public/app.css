@@ -44,3 +44,38 @@ body{background:var(--bg);color:var(--ink)}
 #fxQuote{background:#0d1a2b;border:1px solid #294463;border-radius:12px;padding:14px;color:#d9e8ff;line-height:1.6}
 #cryptoPayAddress{max-width:100%;overflow-wrap:anywhere}
 @media(max-width:680px){.form-grid{grid-template-columns:1fr}}
+
+
+/* Aurapay fintech dashboard refresh */
+:root{--aurapay-accent:#7c9cff;--aurapay-green:#4fe0b0;--aurapay-panel:#111d31;--aurapay-panel-2:#14243b}
+body{background:radial-gradient(ellipse at 78% 0%,#142844 0%,#0b1220 42%,#080e19 100%);font-family:"DM Sans",Inter,system-ui,sans-serif}
+.sidebar{background:linear-gradient(180deg,#0b1424 0%,#080d18 100%);border-right:1px solid #24334b}
+.brand{margin-bottom:34px}.logo{background:linear-gradient(135deg,#9eb7ff,#5ce1bb);box-shadow:0 8px 24px #6d8fff35}
+.nav{border:1px solid transparent;transition:background .18s,border-color .18s,transform .18s}
+.nav:hover,.nav.active{background:linear-gradient(90deg,#1c3150,#16253b);border-color:#31476a;transform:translateX(2px)}
+.topbar{background:#0e1929e8;backdrop-filter:blur(14px);border-bottom-color:#263750}
+.page{padding-top:34px}.welcome h1{letter-spacing:-1.3px}.welcome h1 em{color:var(--aurapay-green)}
+.eyebrow{color:#91a6c8}
+.primary{background:linear-gradient(135deg,#7294ff,#5277eb);border:1px solid #92aaff50;box-shadow:0 8px 24px #5277eb2b;border-radius:11px}
+.primary:hover{background:linear-gradient(135deg,#8aa7ff,#6387f3)}
+.balance-grid{gap:16px}.balance-card{background:linear-gradient(150deg,#15243a,#101b2c);border-color:#2a3c57;border-radius:16px;box-shadow:0 12px 32px #0002;min-height:136px}
+.balance-card:first-child{background:linear-gradient(135deg,#233f67,#142b4b 70%,#123b3b);border:1px solid #45648d}
+.balance-card h2{letter-spacing:-.6px}.balance-card small{color:#9eb1cb}
+.quick-actions{gap:12px}.quick-actions button{background:#111d30;border-color:#2a3b55;border-radius:13px;min-width:145px;transition:transform .18s,border-color .18s}
+.quick-actions button:hover{transform:translateY(-2px);border-color:#6587c9}
+.quick-actions b{background:#20395d;color:#b9ccff}
+.notice,.table-card{background:linear-gradient(145deg,#111d30,#0f1929);border-color:#293a55;border-radius:16px;box-shadow:0 12px 32px #0002}
+.nuban-card{background:linear-gradient(120deg,#122d35,#102235 55%,#172744);border-color:#2d655c}
+.nuban-line{border-bottom-color:#2b3d57}.nuban-line b{font-weight:700}
+.section-title h2{letter-spacing:-.3px}
+.table-card{overflow:auto}.table-head,.transaction{min-width:560px}
+.field input,.field select{border-radius:10px;padding:14px;background:#0b1525;border-color:#33445f}
+.field input:focus,.field select:focus{box-shadow:0 0 0 3px #7c9cff20}
+.secondary{border-radius:11px;background:#172b47;border-color:#385578}
+.fee-preview{margin:12px 0;padding:13px 15px;border:1px solid #315a55;background:#102b2b;border-radius:10px;color:#a9f1d8;font-size:12px;line-height:1.6}
+.crypto-market{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:13px}
+.crypto-asset{display:flex;flex-direction:column;gap:7px;padding:18px;border:1px solid #2a3e5b;border-radius:13px;background:linear-gradient(145deg,#172944,#101b2d)}
+.crypto-asset b{font-size:13px}.crypto-asset strong{font:800 20px Manrope;color:#edf4ff;margin-top:7px}.crypto-asset span,.crypto-asset small{font-size:10px;color:#9eafc7}.crypto-asset .positive,.crypto-asset .negative{font-weight:700}
+.crypto-disclaimer{margin-top:20px;padding-top:14px;border-top:1px solid #2b3d56;font-size:11px!important}
+@media(max-width:850px){.page{padding:24px 18px}.topbar{padding:0 18px}}
+@media(max-width:520px){.balance-grid{grid-template-columns:1fr 1fr}.balance-card{min-height:120px}.quick-actions button{min-width:0;padding:11px}.table-head,.transaction{min-width:500px}}
