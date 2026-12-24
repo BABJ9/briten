@@ -113,6 +113,35 @@ async function api(req,res,url){
 
  const user=await userFrom(req);
 
+ if(url.pathname==="/api/nowpayments/deposits"&&req.method==="POST"){
+  await requireVerifiedKyc(user.id);env("NOWPAYMENTS_API_KEY");
+  const b=await body(req),usd=Number(b.amount),payCurrency=String(b.payCurrency||"").toLowerCase();
+  if(!Number.isFinite(usd)||usd<5||usd>50000||Math.round(usd*100)!==usd*100)throw new HttpError(400,"Enter a USD amount between 5 and 50,000 with up to two decimals.");
+  if(!/^[a-z0-9]{2,20}$/.test(payCurrency))throw new HttpError(400,"Choose a supported cryptocurrency.");
+  const reference=ref("APNP");
+  await db("aurapay_deposit_intents",{method:"POST",headers:{Prefer:"return=minimal"},body:JSON.stringify({user_id:user.id,currency:"USD",amount:usd,reference,status:"pending"})});
+  let response,data;
+  try{response=await fetch("https://api.nowpayments.io/v1/payment",{method:"POST",headers:{"x-api-key":process.env.NOWPAYMENTS_API_KEY,"Content-Type":"application/json"},body:JSON.stringify({price_amount:usd,price_currency:"usd",pay_currency:payCurrency,order_id:reference,order_description:"Aurapay USD wallet funding"}) ,signal:AbortSignal.timeout(20000)});data=await response.json().catch(()=>({}));}
+  catch{await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})}).catch(()=>{});throw new HttpError(502,"NOWPayments is temporarily unreachable.");}
+  if(!response.ok||!data.payment_id||!data.pay_address){await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})});throw new HttpError(502,data.message||"NOWPayments could not create the crypto payment.");}
+  await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({provider_transaction_id:String(data.payment_id),checkout_url:String(data.pay_address)})});
+  return send(res,201,{reference,paymentId:String(data.payment_id),paymentStatus:data.payment_status,payAddress:data.pay_address,payAmount:data.pay_amount,payCurrency:data.pay_currency,priceAmount:usd,priceCurrency:"USD",expiresAt:data.expiration_estimate_date||null});
+ }
+ if(url.pathname==="/api/nowpayments/deposits/status"&&req.method==="GET"){
+  await requireVerifiedKyc(user.id);env("NOWPAYMENTS_API_KEY");
+  const reference=String(url.searchParams.get("reference")||"");if(!reference)throw new HttpError(400,"Deposit reference is required.");
+  const rows=await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference)+"&user_id=eq."+encodeURIComponent(user.id)+"&select=reference,amount,currency,status,provider_transaction_id");
+  const intent=rows?.[0];if(!intent)throw new HttpError(404,"Crypto deposit not found.");
+  if(intent.status==="successful")return send(res,200,{reference,status:"finished",credited:true});
+  if(!intent.provider_transaction_id)throw new HttpError(409,"The crypto payment has not been initialized.");
+  const r=await fetch("https://api.nowpayments.io/v1/payment/"+encodeURIComponent(intent.provider_transaction_id),{headers:{"x-api-key":process.env.NOWPAYMENTS_API_KEY},signal:AbortSignal.timeout(15000)});
+  const p=await r.json().catch(()=>({}));
+  if(!r.ok||String(p.order_id)!==reference||String(p.price_currency||"").toLowerCase()!=="usd"||Math.abs(Number(p.price_amount)-Number(intent.amount))>0.01)throw new HttpError(502,"Could not verify the crypto payment against this Aurapay deposit.");
+  const status=String(p.payment_status||"").toLowerCase();
+  if(status==="finished"){await rpc("aurapay_credit_deposit",{p_reference:reference,p_provider_transaction_id:String(intent.provider_transaction_id)});return send(res,200,{reference,status:"finished",credited:true});}
+  if(["failed","expired","refunded"].includes(status))await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})});
+  return send(res,200,{reference,status,credited:false});
+ }
  if(url.pathname==="/api/transfers/rates"&&req.method==="GET"){
   await requireVerifiedKyc(user.id);
   const source=currency(url.searchParams.get("sourceCurrency")||"NGN");
