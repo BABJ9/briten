@@ -35,3 +35,12 @@ body{background:var(--bg);color:var(--ink)}
 .nuban-line{display:flex;justify-content:space-between;gap:16px;padding:12px 0;border-bottom:1px solid #263247;font-size:12px}.nuban-line span{color:#96a3b8}.nuban-line b{color:#edf3ff;text-align:right;overflow-wrap:anywhere}
 .sumsub-card{background:#111b2d;border-color:#263247;color:#e8edf7}.sumsub-card #sumsub-websdk-container{width:100%;min-height:0;margin-top:20px;border-radius:12px;overflow:hidden}.sumsub-card .text-button{margin-left:12px}
 #startKyc:disabled{opacity:.65;cursor:not-allowed}
+
+/* International payouts and crypto funding */
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+.form-grid .field{min-width:0}
+.secondary{background:#1b2d45;border:1px solid #36516f;color:#dceaff;border-radius:10px;padding:12px 18px;font:inherit;font-weight:700;cursor:pointer}
+.secondary:disabled,.primary:disabled{opacity:.55;cursor:not-allowed}
+#fxQuote{background:#0d1a2b;border:1px solid #294463;border-radius:12px;padding:14px;color:#d9e8ff;line-height:1.6}
+#cryptoPayAddress{max-width:100%;overflow-wrap:anywhere}
+@media(max-width:680px){.form-grid{grid-template-columns:1fr}}
