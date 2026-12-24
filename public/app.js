@@ -48,6 +48,27 @@ $("copyKycNuban")?.addEventListener("click",()=>copyAccountNumber("kycAccountNum
 $("apiKeyForm")?.addEventListener("submit",async e=>{e.preventDefault();const form=e.currentTarget,button=$("createApiKey");button.disabled=true;button.textContent="Generating…";$("apiKeyError").textContent="";$("newApiKey").hidden=true;try{const data=Object.fromEntries(new FormData(form));data.scopes=Array.from(form.elements.scopes.selectedOptions).filter(x=>x.selected).map(x=>x.value);const result=await request("/api/developer/keys",{method:"POST",body:JSON.stringify(data)});$("newApiKeyValue").textContent=result.key;$("newApiKey").hidden=false;await loadApiKeys();}catch(err){$("apiKeyError").textContent=err.message;}finally{button.disabled=false;button.textContent="Generate API key";}});
 $("copyApiKey")?.addEventListener("click",async()=>{try{await navigator.clipboard.writeText($("newApiKeyValue").textContent);toast("API key copied.");}catch{toast("Select and copy the key manually.");}});
 
+
+async function getFxQuote(){
+ const form=$("crossBorderForm");if(!form)return;
+ const source=form.elements.sourceCurrency.value,destination=form.elements.destinationCurrency.value,amount=form.elements.amount.value;
+ const box=$("fxQuote"),button=$("getFxQuote");button.disabled=true;box.textContent="Fetching live transfer rate…";$("fxError").textContent="";
+ try{const q=await request("/api/transfers/rates?sourceCurrency="+encodeURIComponent(source)+"&destinationCurrency="+encodeURIComponent(destination)+"&amount="+encodeURIComponent(amount));
+ box.textContent="Live quote: "+money(q.sourceAmount,source)+" debited from your "+source+" wallet → "+money(q.destinationAmount,destination)+" received. Rate: 1 "+source+" = "+Number(q.rate).toFixed(8)+" "+destination+". Rates can change before submission.";
+ }catch(e){box.textContent="No quote available."; $("fxError").textContent=e.message;}finally{button.disabled=false;}
+}
+$("getFxQuote")?.addEventListener("click",getFxQuote);
+$("fxSource")?.addEventListener("change",()=>{if($("fxSource").value===$("fxDestination").value)$("fxDestination").value=$("fxSource").value==="NGN"?"USD":"NGN";getFxQuote();});
+$("fxDestination")?.addEventListener("change",()=>{if($("fxSource").value===$("fxDestination").value)$("fxSource").value=$("fxDestination").value==="NGN"?"USD":"NGN";getFxQuote();});
+$("fxAmount")?.addEventListener("change",getFxQuote);
+$("crossBorderForm")?.addEventListener("submit",async e=>{
+ e.preventDefault();const form=e.currentTarget,button=$("submitFxPayout");button.disabled=true;button.textContent="Submitting securely…";$("fxError").textContent="";
+ const data=Object.fromEntries(new FormData(form));data.idempotencyKey=sessionStorage.getItem("aurapay-fx-idem")||crypto.randomUUID();sessionStorage.setItem("aurapay-fx-idem",data.idempotencyKey);
+ try{const result=await request("/api/transfers/cross-border",{method:"POST",body:JSON.stringify(data)});toast(result.message||"International payout submitted.");$("fxQuote").textContent="Reference: "+result.reference+" · Status: "+result.status+" · Debited "+money(result.sourceAmount,result.sourceCurrency)+" · Recipient amount "+money(result.destinationAmount,result.destinationCurrency);if(["successful","failed","reversed"].includes(String(result.status).toLowerCase()))sessionStorage.removeItem("aurapay-fx-idem");await refresh();}
+ catch(err){$("fxError").textContent=err.message;if(/rejected|failed|returned/i.test(err.message))sessionStorage.removeItem("aurapay-fx-idem");}
+ finally{button.disabled=false;button.textContent="Send international payout";}
+});
+
 document.addEventListener("click",e=>{const action=e.target.closest("[data-action]");if(action)openAction(action.dataset.action);const v=e.target.closest("[data-view]");if(v)showView(v.dataset.view);});
 $("closeModal").onclick=()=>$("modal").hidden=true;$("menu").onclick=()=>$("sidebar").classList.toggle("open");
 $("actionForm").onsubmit=async e=>{e.preventDefault();const b=$("formSubmit");b.disabled=true;b.textContent="Processing…";$("formError").textContent="";const data=Object.fromEntries(new FormData(e.currentTarget));const type=e.currentTarget.dataset.type;if(type==="withdraw"){data.idempotencyKey=sessionStorage.getItem("aurapay-withdrawal-idem")||crypto.randomUUID();sessionStorage.setItem("aurapay-withdrawal-idem",data.idempotencyKey);}try{if(type==="deposit"){const d=await request("/api/deposits",{method:"POST",body:JSON.stringify({...data,name:userData.user.name})});location.href=d.checkoutUrl;return;}if(type==="transfer"){await request("/api/transfers/internal",{method:"POST",body:JSON.stringify(data)});toast("Transfer completed.");}else{const result=await request("/api/withdrawals",{method:"POST",body:JSON.stringify(data)});if(["successful","failed","reversed"].includes(String(result.status||"").toLowerCase()))sessionStorage.removeItem("aurapay-withdrawal-idem");toast(result.message||"Bank payout submitted.");}$("modal").hidden=true;await refresh();}catch(err){if(type==="withdraw"&&/rejected|failed|released/i.test(err.message))sessionStorage.removeItem("aurapay-withdrawal-idem");$("formError").textContent=err.message;}finally{b.disabled=false;b.textContent=type==="deposit"?"Continue to payment":type==="transfer"?"Send transfer":"Submit withdrawal";}};
