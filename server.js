@@ -173,7 +173,7 @@ async function api(req,res,url){
   if(b.payoutExtraId)payload.payout_extra_id=String(b.payoutExtraId).slice(0,100);
   return send(res,201,await nowpayments("/v1/invoice-payment",{method:"POST",body:JSON.stringify(payload)}));
  }
- const nowPayEstimate=url.pathname.match(/^\\/api\\/nowpayments\\/payments\\/([0-9]+)\\/update-estimate$/);
+ const nowPayEstimateParts=url.pathname.split("/");const nowPayEstimate=nowPayEstimateParts.length===6&&nowPayEstimateParts[1]==="api"&&nowPayEstimateParts[2]==="nowpayments"&&nowPayEstimateParts[3]==="payments"&&/^[0-9]+$/.test(nowPayEstimateParts[4])&&nowPayEstimateParts[5]==="update-estimate"?[url.pathname,nowPayEstimateParts[4]]:null;
  if(nowPayEstimate&&req.method==="POST"){
   const rows=await db("aurapay_nowpayments_orders?user_id=eq."+encodeURIComponent(user.id)+"&provider_payment_id=eq."+encodeURIComponent(nowPayEstimate[1])+"&select=id,provider_payment_id");if(!rows?.[0])throw new HttpError(404,"Payment not found.");
   return send(res,200,await nowpayments("/v1/payment/"+encodeURIComponent(nowPayEstimate[1])+"/update-merchant-estimate",{method:"POST",body:"{}"}));
