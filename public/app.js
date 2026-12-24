@@ -49,6 +49,16 @@ $("apiKeyForm")?.addEventListener("submit",async e=>{e.preventDefault();const fo
 $("copyApiKey")?.addEventListener("click",async()=>{try{await navigator.clipboard.writeText($("newApiKeyValue").textContent);toast("API key copied.");}catch{toast("Select and copy the key manually.");}});
 
 
+
+let nowPaymentReference="",nowPaymentAddress="";
+$("cryptoDepositForm")?.addEventListener("submit",async e=>{
+ e.preventDefault();const form=e.currentTarget,button=$("createCryptoPayment");button.disabled=true;button.textContent="Creating payment…";$("cryptoDepositError").textContent="";$("cryptoPaymentDetails").hidden=true;
+ try{const result=await request("/api/nowpayments/deposits",{method:"POST",body:JSON.stringify(Object.fromEntries(new FormData(form)))});nowPaymentReference=result.reference;nowPaymentAddress=result.payAddress;$("cryptoPayAmount").textContent=String(result.payAmount)+" "+String(result.payCurrency).toUpperCase();$("cryptoPayCurrency").textContent=String(result.payCurrency).toUpperCase();$("cryptoPayAddress").textContent=result.payAddress;$("cryptoPayReference").textContent=result.reference;$("cryptoPayStatus").textContent="Waiting for payment. Send the exact amount on the selected network."; $("cryptoPaymentDetails").hidden=false;}
+ catch(err){$("cryptoDepositError").textContent=err.message;}finally{button.disabled=false;button.textContent="Create crypto payment";}
+});
+$("copyCryptoAddress")?.addEventListener("click",async()=>{try{await navigator.clipboard.writeText(nowPaymentAddress);toast("Crypto address copied.");}catch{toast("Select and copy the address.");}});
+$("checkCryptoPayment")?.addEventListener("click",async()=>{if(!nowPaymentReference)return;const button=$("checkCryptoPayment");button.disabled=true;$("cryptoPayStatus").textContent="Checking payment…";try{const result=await request("/api/nowpayments/deposits/status?reference="+encodeURIComponent(nowPaymentReference));$("cryptoPayStatus").textContent=result.credited?"Payment confirmed. USD wallet credited.":"Payment status: "+result.status+". Wallet is not credited yet.";if(result.credited)await refresh();}catch(err){$("cryptoPayStatus").textContent=err.message;}finally{button.disabled=false;}});
+
 async function getFxQuote(){
  const form=$("crossBorderForm");if(!form)return;
  const source=form.elements.sourceCurrency.value,destination=form.elements.destinationCurrency.value,amount=form.elements.amount.value;
