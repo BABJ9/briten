@@ -68,6 +68,9 @@ async function clubKonnectGet(endpoint,params={}){
  if(!r.ok||String(d.status||"").toUpperCase()==="ERROR"||String(d.statuscode||"").toUpperCase()==="INVALID_CREDENTIALS")throw new HttpError(502,"The selected service is temporarily unavailable. Please try again later.");
  return d;
 }
+async function nowpayments(pathname,options={}){env("NOWPAYMENTS_API_KEY");let r,d;try{r=await fetch("https://api.nowpayments.io"+pathname,{...options,headers:{"x-api-key":process.env.NOWPAYMENTS_API_KEY,"Content-Type":"application/json",...(options.headers||{})},signal:AbortSignal.timeout(20000)});d=await r.json().catch(()=>({}));}catch{throw new HttpError(502,"NOWPayments is temporarily unreachable.");}if(!r.ok)throw new HttpError(r.status===400?400:502,d.message||d.error||"NOWPayments request could not be completed.");return d;}
+function sortedJson(value){if(Array.isArray(value))return value.map(sortedJson);if(value&&typeof value==="object")return Object.keys(value).sort().reduce((o,k)=>(o[k]=sortedJson(value[k]),o),{});return value;}
+function verifyNowpaymentsIpn(payload,signature){if(!process.env.NOWPAYMENTS_IPN_SECRET||!signature)return false;const expected=crypto.createHmac("sha512",process.env.NOWPAYMENTS_IPN_SECRET).update(JSON.stringify(sortedJson(payload))).digest("hex");try{return crypto.timingSafeEqual(Buffer.from(expected,"hex"),Buffer.from(String(signature),"hex"));}catch{return false;}}
 function cleanProviderName(v){return String(v||"").normalize("NFKD").replace(/[^a-z0-9]/gi,"").toLowerCase();}
 
 async function api(req,res,url){
@@ -96,10 +99,45 @@ async function api(req,res,url){
   }catch(e){await db("aurapay_kyc_checks?user_id=eq."+encodeURIComponent(check.user_id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"pending",review_note:"BVN consent or matching could not be confirmed. Please retry.",updated_at:new Date().toISOString()})}).catch(()=>{});res.writeHead(302,{Location:APP_URL+"/kyc?identity=pending"});return res.end();}
  }
 
+ if(url.pathname==="/api/webhooks/nowpayments"&&req.method==="POST"){
+  const payload=await body(req),signature=String(req.headers["x-nowpayments-sig"]||"");
+  if(!verifyNowpaymentsIpn(payload,signature))throw new HttpError(401,"Invalid NOWPayments notification signature.");
+  const paymentId=String(payload.payment_id||payload.id||""),orderId=String(payload.order_id||"");
+  if(paymentId||orderId){
+   const filters=paymentId?"provider_payment_id=eq."+encodeURIComponent(paymentId):"order_id=eq."+encodeURIComponent(orderId);
+   const rows=await db("aurapay_nowpayments_orders?"+filters+"&select=id,reference,user_id,order_id,provider_payment_id,status,price_amount,price_currency");
+   const order=rows?.[0];
+   if(order&&(!orderId||order.order_id===orderId)&&(!payload.price_amount||Math.abs(Number(payload.price_amount)-Number(order.price_amount))<0.0000001)&&(!payload.price_currency||String(payload.price_currency).toLowerCase()===String(order.price_currency).toLowerCase())){
+    await db("aurapay_nowpayments_orders?id=eq."+order.id,{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:String(payload.payment_status||payload.payout_status||"updated").toLowerCase(),provider_payload:payload,updated_at:new Date().toISOString()})});
+   }
+  }
+  return send(res,200,{received:true});
+ }
  if(url.pathname==="/api/webhooks/flutterwave"&&req.method==="POST"){if(!verifyWebhookSignature(req.headers))throw new HttpError(401,"Invalid webhook signature.");const payload=await body(req);const txId=payload.data?.id;if(txId&&payload.event==="charge.completed"){const tx=await verifyTransaction(String(txId));if(tx.status==="successful"&&tx.currency==="NGN"){const accountRows=await db("aurapay_accounts?provider=eq.primary_payments&provider_account_id=eq."+encodeURIComponent(String(tx.tx_ref||""))+"&asset=eq.NGN&select=user_id,account_number");const account=accountRows?.[0];if(account){assertVerifiedPayment(tx,{txRef:String(tx.tx_ref),amountMinor:1,currency:"NGN"});const depositRef="VAD_"+String(txId);await rpc("aurapay_credit_virtual_account_deposit",{p_user_id:account.user_id,p_reference:depositRef,p_amount:Number(tx.amount),p_currency:"NGN",p_provider_transaction_id:String(txId),p_originator_name:String(payload.meta_data?.originatorname||""),p_originator_bank:String(payload.meta_data?.bankname||"")});}}}const transferPayload=payload.data||payload.transfer||{};if((payload.event==="transfer.completed"||payload["event.type"]==="Transfer")&&transferPayload.id&&transferPayload.reference){const found=await db("aurapay_transfers?reference=eq."+encodeURIComponent(String(transferPayload.reference))+"&select=reference,status,provider_transfer_id,amount_ngn,recipient_account_number,recipient_bank_code");const order=found?.[0];if(order&&order.status==="processing"){const vr=await fetch("https://api.flutterwave.com/v3/transfers/"+encodeURIComponent(String(transferPayload.id)),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const vd=await vr.json().catch(()=>({}));const t=vd.data;if(vr.ok&&t&&t.reference===order.reference&&t.currency==="NGN"&&String(t.account_number)===order.recipient_account_number&&String(t.bank_code)===order.recipient_bank_code&&Number(t.amount)>=Number(order.amount_ngn)&&["SUCCESSFUL","SUCCESS","FAILED","REVERSED"].includes(String(t.status).toUpperCase())){await rpc("aurapay_settle_bank_transfer_v2",{p_reference:order.reference,p_status:String(t.status).toUpperCase(),p_provider_reference:String(t.reference),p_note:t.complete_message||"payment provider webhook verified"});}}}const crossRef=String(transferPayload.reference||"");if(crossRef){const fxRows=await db("aurapay_crossborder_transfers?reference=eq."+encodeURIComponent(crossRef)+"&select=reference,status,transfer_id");const fx=fxRows?.[0];if(fx&&fx.status==="processing"&&transferPayload.id){const vr=await fetch("https://api.flutterwave.com/v3/transfers/"+encodeURIComponent(String(transferPayload.id)),{headers:{Authorization:"Bearer "+process.env.FLW_SECRET_KEY},signal:AbortSignal.timeout(12000)});const vd=await vr.json().catch(()=>({}));const t=vd.data;if(vr.ok&&t&&t.reference===crossRef){await rpc("aurapay_settle_crossborder_transfer",{p_reference:crossRef,p_status:String(t.status||"PROCESSING"),p_transfer_id:String(t.id||""),p_response:t});}}}const billTx=String(payload.data?.tx_ref||"");if(billTx){const billRows=await db("aurapay_bill_orders?provider_reference=eq."+encodeURIComponent(billTx)+"&select=reference,status");const bill=billRows?.[0];if(bill&&bill.status==="pending")await reconcileBill(bill.reference,billTx);}return send(res,200,{received:true});}
 
  if(url.pathname.startsWith("/api/v1/")&&["GET","POST"].includes(req.method)){
-  const route=url.pathname;const customerParts=route.split("/");const customerRoute=route.startsWith("/api/v1/customers/")&&route.endsWith("/wallets")&&customerParts.length===6;const isCreateCustomerWallet=req.method==="POST"&&customerRoute;const isCustomerWalletList=req.method==="GET"&&customerRoute;const isDeveloperTransfer=req.method==="POST"&&route==="/api/v1/transfers";const scope=route==="/api/v1/transactions"?"transactions:read":isDeveloperTransfer?"transactions:write":isCreateCustomerWallet?"wallet:create":"wallet:read";const key=await developerKeyFrom(req,scope);const id=encodeURIComponent(key.user_id);
+  const route=url.pathname;const customerParts=route.split("/");const customerRoute=route.startsWith("/api/v1/customers/")&&route.endsWith("/wallets")&&customerParts.length===6;const isCreateCustomerWallet=req.method==="POST"&&customerRoute;const isCustomerWalletList=req.method==="GET"&&customerRoute;const isDeveloperTransfer=req.method==="POST"&&route==="/api/v1/transfers";const isCardList=req.method==="GET"&&route==="/api/v1/cards";const isCardCreate=req.method==="POST"&&route==="/api/v1/cards";const cardAction=route.match(/^\\/api\\/v1\\/cards\\/([0-9a-f-]{36})\\/(freeze|unfreeze)$/i);const scope=route==="/api/v1/transactions"?"transactions:read":isDeveloperTransfer?"transactions:write":isCreateCustomerWallet?"wallet:create":isCardCreate?"cards:write":isCardList?"cards:read":cardAction?"cards:write":"wallet:read";const key=await developerKeyFrom(req,scope);const id=encodeURIComponent(key.user_id);
+  if(isCardList){const cards=await db("aurapay_developer_cards?developer_user_id=eq."+id+"&select=id,customer_id,provider,provider_card_id,card_type,status,last4,currency,created_at&order=created_at.desc");return send(res,200,{data:cards});}
+  if(isCardCreate){
+   const b=await body(req),customerId=String(b.customerId||"").trim(),cur=String(b.currency||"USD").toUpperCase();
+   if(!/^[A-Za-z0-9._:@-]{1,100}$/.test(customerId)||!["USD","NGN","EUR","GBP"].includes(cur))throw new HttpError(400,"Provide a valid customerId and supported card currency.");
+   env("CARD_ISSUER_API_URL","CARD_ISSUER_API_KEY");
+   const issuerUrl=process.env.CARD_ISSUER_API_URL.replace(/\\/+$/,"")+"/cards";
+   let response,data;try{response=await fetch(issuerUrl,{method:"POST",headers:{Authorization:"Bearer "+process.env.CARD_ISSUER_API_KEY,"Content-Type":"application/json"},body:JSON.stringify({customer_id:customerId,currency:cur,type:"virtual",reference:String(b.reference||ref("APCARD"))}),signal:AbortSignal.timeout(20000)});data=await response.json().catch(()=>({}));}catch{throw new HttpError(502,"The card issuer is temporarily unreachable.");}
+   if(!response.ok||!(data.id||data.card_id||data.data?.id||data.data?.card_id))throw new HttpError(502,"The card issuer did not confirm virtual-card creation.");
+   const cardData=data.data||data,providerCardId=String(cardData.id||cardData.card_id),saved=await db("aurapay_developer_cards",{method:"POST",headers:{Prefer:"return=representation"},body:JSON.stringify({developer_user_id:key.user_id,customer_id:customerId,provider:"configured_issuer",provider_card_id:providerCardId,card_type:"virtual",status:String(cardData.status||"active").toLowerCase(),last4:String(cardData.last4||cardData.last_four||"").slice(-4),currency:cur,metadata:{issuer_response:data}})});
+   return send(res,201,{card:saved?.[0]||null});
+  }
+  if(cardAction){
+   env("CARD_ISSUER_API_URL","CARD_ISSUER_API_KEY");
+   const cardId=cardAction[1],action=cardAction[2].toLowerCase(),rows=await db("aurapay_developer_cards?id=eq."+cardId+"&developer_user_id=eq."+id+"&select=id,provider_card_id,status");
+   const card=rows?.[0];if(!card)throw new HttpError(404,"Card not found.");
+   const issuerUrl=process.env.CARD_ISSUER_API_URL.replace(/\\/+$/,"")+"/cards/"+encodeURIComponent(card.provider_card_id)+"/"+action;
+   let response,data;try{response=await fetch(issuerUrl,{method:"POST",headers:{Authorization:"Bearer "+process.env.CARD_ISSUER_API_KEY,"Content-Type":"application/json"},body:"{}",signal:AbortSignal.timeout(15000)});data=await response.json().catch(()=>({}));}catch{throw new HttpError(502,"The card issuer is temporarily unreachable.");}
+   if(!response.ok)throw new HttpError(502,"The issuer could not "+action+" this card.");
+   const status=action==="freeze"?"frozen":"active";await db("aurapay_developer_cards?id=eq."+cardId,{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status,updated_at:new Date().toISOString(),metadata:{last_issuer_response:data}})});
+   return send(res,200,{ok:true,status});
+  }
   const customerMatch=customerRoute?customerParts:null;
   if(customerMatch&&(isCreateCustomerWallet||isCustomerWalletList)){
    const customerId=decodeURIComponent(customerMatch[4]);if(!/^[a-zA-Z0-9._:@-]{1,100}$/.test(customerId))throw new HttpError(400,"customer_id must be 1–100 letters, numbers or . _ : @ - characters.");
@@ -120,6 +158,33 @@ async function api(req,res,url){
 
  const user=await userFrom(req);
 
+ if(url.pathname==="/api/nowpayments/currencies"&&req.method==="GET"){const d=await nowpayments("/v1/currencies");return send(res,200,d);}
+ if(url.pathname==="/api/nowpayments/minimum"&&req.method==="GET"){const from=String(url.searchParams.get("from")||"btc").toLowerCase(),to=String(url.searchParams.get("to")||"usd").toLowerCase();if(!/^[a-z0-9]{2,20}$/.test(from)||!/^[a-z0-9]{2,20}$/.test(to))throw new HttpError(400,"Choose valid payment currencies.");return send(res,200,await nowpayments("/v1/min-amount?currency_from="+encodeURIComponent(from)+"&currency_to="+encodeURIComponent(to)));}
+ if(url.pathname==="/api/nowpayments/estimate"&&req.method==="GET"){const amountValue=amount(url.searchParams.get("amount")),from=String(url.searchParams.get("from")||"usd").toLowerCase(),to=String(url.searchParams.get("to")||"btc").toLowerCase();return send(res,200,await nowpayments("/v1/estimate?amount="+encodeURIComponent(amountValue)+"&currency_from="+encodeURIComponent(from)+"&currency_to="+encodeURIComponent(to)));}
+ if(url.pathname==="/api/nowpayments/payments"&&req.method==="POST"){
+  const b=await body(req),priceAmount=amount(b.amount),priceCurrency=String(b.priceCurrency||"usd").toLowerCase(),payCurrency=String(b.payCurrency||"").toLowerCase(),reference=ref("APNP"),orderId=String(b.orderId||reference).slice(0,100);
+  if(!/^[a-z0-9]{2,20}$/.test(priceCurrency)||!(/^[a-z0-9]{2,20}$/.test(payCurrency)))throw new HttpError(400,"Choose a valid price currency and crypto payment currency.");
+  const payload={price_amount:priceAmount,price_currency:priceCurrency,pay_currency:payCurrency,ipn_callback_url:APP_URL+"/api/webhooks/nowpayments",order_id:orderId,order_description:String(b.description||"Aurapay crypto payment").slice(0,255)};
+  const d=await nowpayments("/v1/payment",{method:"POST",body:JSON.stringify(payload)});
+  if(!d.payment_id||!d.pay_address)throw new HttpError(502,"NOWPayments did not return a payment address.");
+  const saved=await db("aurapay_nowpayments_orders",{method:"POST",headers:{Prefer:"return=representation"},body:JSON.stringify({user_id:user.id,reference,payment_type:"payment",provider_payment_id:String(d.payment_id),order_id:orderId,status:String(d.payment_status||"waiting"),price_amount:priceAmount,price_currency:priceCurrency,pay_currency:String(d.pay_currency||payCurrency),pay_address:String(d.pay_address),pay_amount:Number(d.pay_amount||0),checkout_url:String(d.pay_address),provider_payload:d})});
+  return send(res,201,{reference,paymentId:String(d.payment_id),status:d.payment_status,payAddress:d.pay_address,payAmount:d.pay_amount,payCurrency:d.pay_currency,priceAmount,priceCurrency,orderId,expiresAt:d.expiration_estimate_date||null,record:saved?.[0]||null});
+ }
+ if(url.pathname==="/api/nowpayments/invoices"&&req.method==="POST"){
+  const b=await body(req),priceAmount=amount(b.amount),priceCurrency=String(b.priceCurrency||"usd").toLowerCase(),reference=ref("APNI"),orderId=String(b.orderId||reference).slice(0,100);
+  if(!/^[a-z0-9]{2,20}$/.test(priceCurrency))throw new HttpError(400,"Choose a valid invoice currency.");
+  const payload={price_amount:priceAmount,price_currency:priceCurrency,order_id:orderId,order_description:String(b.description||"Aurapay invoice").slice(0,255),ipn_callback_url:APP_URL+"/api/webhooks/nowpayments",success_url:APP_URL+"/dashboard",cancel_url:APP_URL+"/dashboard"};
+  const d=await nowpayments("/v1/invoice",{method:"POST",body:JSON.stringify(payload)});
+  const invoiceUrl=d.invoice_url||d.url;if(!invoiceUrl)throw new HttpError(502,"NOWPayments did not return an invoice/payment link.");
+  const saved=await db("aurapay_nowpayments_orders",{method:"POST",headers:{Prefer:"return=representation"},body:JSON.stringify({user_id:user.id,reference,payment_type:"invoice",provider_payment_id:String(d.id||d.invoice_id||""),order_id:orderId,status:"created",price_amount:priceAmount,price_currency:priceCurrency,invoice_url:String(invoiceUrl),checkout_url:String(invoiceUrl),provider_payload:d})});
+  return send(res,201,{reference,invoiceUrl,orderId,record:saved?.[0]||null});
+ }
+ if(url.pathname==="/api/nowpayments/orders"&&req.method==="GET"){const rows=await db("aurapay_nowpayments_orders?user_id=eq."+encodeURIComponent(user.id)+"&select=reference,payment_type,provider_payment_id,order_id,status,price_amount,price_currency,pay_currency,pay_address,pay_amount,invoice_url,created_at&order=created_at.desc&limit=50");return send(res,200,{orders:rows});}
+ const nowPayStatus=url.pathname.match(/^\\/api\\/nowpayments\\/payments\\/([^/]+)$/);
+ if(nowPayStatus&&req.method==="GET"){const rows=await db("aurapay_nowpayments_orders?provider_payment_id=eq."+encodeURIComponent(nowPayStatus[1])+"&user_id=eq."+encodeURIComponent(user.id)+"&select=id,reference,order_id,provider_payment_id,status,price_amount,price_currency");const order=rows?.[0];if(!order)throw new HttpError(404,"Payment not found.");const d=await nowpayments("/v1/payment/"+encodeURIComponent(nowPayStatus[1]));if(String(d.order_id)!==order.order_id||Math.abs(Number(d.price_amount)-Number(order.price_amount))>0.0000001||String(d.price_currency).toLowerCase()!==order.price_currency)throw new HttpError(502,"NOWPayments payment details did not match this Aurapay order.");const status=String(d.payment_status||"waiting").toLowerCase();await db("aurapay_nowpayments_orders?id=eq."+order.id,{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status,provider_payload:d,updated_at:new Date().toISOString()})});return send(res,200,{reference:order.reference,paymentId:order.provider_payment_id,status,payment:d});}
+ if(url.pathname==="/api/nowpayments/payouts"&&req.method==="POST"){env("NOWPAYMENTS_PAYOUT_JWT");const b=await body(req);if(!Array.isArray(b.withdrawals)||!b.withdrawals.length||b.withdrawals.length>100)throw new HttpError(400,"Provide between 1 and 100 payout instructions.");const payload={ipn_callback_url:APP_URL+"/api/webhooks/nowpayments",withdrawals:b.withdrawals};return send(res,202,await nowpayments("/v1/payout",{method:"POST",headers:{Authorization:"Bearer "+process.env.NOWPAYMENTS_PAYOUT_JWT},body:JSON.stringify(payload)}));}
+
+
  if(url.pathname==="/api/crypto/market"&&req.method==="GET"){
   const ids="bitcoin,ethereum,tether,binancecoin,solana";
   const marketUrl="https://api.coingecko.com/api/v3/simple/price?ids="+ids+"&vs_currencies=usd,ngn&include_24hr_change=true";
@@ -132,36 +197,6 @@ async function api(req,res,url){
   return send(res,200,{assets,updatedAt:new Date().toISOString()});
  }
 
- if(url.pathname==="/api/nowpayments/deposits"&&["POST","GET"].includes(req.method))throw new HttpError(410,"Crypto deposits are disabled. Add money only by transferring to your permanent Aurapay NGN account.");
- if(url.pathname==="/api/nowpayments/deposits"&&req.method==="POST"){
-  await requireVerifiedKyc(user.id);env("NOWPAYMENTS_API_KEY");
-  const b=await body(req),usd=Number(b.amount),payCurrency=String(b.payCurrency||"").toLowerCase();
-  if(!Number.isFinite(usd)||usd<5||usd>50000||Math.round(usd*100)!==usd*100)throw new HttpError(400,"Enter a USD amount between 5 and 50,000 with up to two decimals.");
-  if(!/^[a-z0-9]{2,20}$/.test(payCurrency))throw new HttpError(400,"Choose a supported cryptocurrency.");
-  const reference=ref("APNP");
-  await db("aurapay_deposit_intents",{method:"POST",headers:{Prefer:"return=minimal"},body:JSON.stringify({user_id:user.id,currency:"USD",amount:usd,reference,status:"pending"})});
-  let response,data;
-  try{response=await fetch("https://api.nowpayments.io/v1/payment",{method:"POST",headers:{"x-api-key":process.env.NOWPAYMENTS_API_KEY,"Content-Type":"application/json"},body:JSON.stringify({price_amount:usd,price_currency:"usd",pay_currency:payCurrency,order_id:reference,order_description:"Aurapay USD wallet funding"}) ,signal:AbortSignal.timeout(20000)});data=await response.json().catch(()=>({}));}
-  catch{await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})}).catch(()=>{});throw new HttpError(502,"NOWPayments is temporarily unreachable.");}
-  if(!response.ok||!data.payment_id||!data.pay_address){await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})});throw new HttpError(502,data.message||"NOWPayments could not create the crypto payment.");}
-  await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({provider_transaction_id:String(data.payment_id),checkout_url:String(data.pay_address)})});
-  return send(res,201,{reference,paymentId:String(data.payment_id),paymentStatus:data.payment_status,payAddress:data.pay_address,payAmount:data.pay_amount,payCurrency:data.pay_currency,priceAmount:usd,priceCurrency:"USD",expiresAt:data.expiration_estimate_date||null});
- }
- if(url.pathname==="/api/nowpayments/deposits/status"&&req.method==="GET"){
-  await requireVerifiedKyc(user.id);env("NOWPAYMENTS_API_KEY");
-  const reference=String(url.searchParams.get("reference")||"");if(!reference)throw new HttpError(400,"Deposit reference is required.");
-  const rows=await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference)+"&user_id=eq."+encodeURIComponent(user.id)+"&select=reference,amount,currency,status,provider_transaction_id");
-  const intent=rows?.[0];if(!intent)throw new HttpError(404,"Crypto deposit not found.");
-  if(intent.status==="successful")return send(res,200,{reference,status:"finished",credited:true});
-  if(!intent.provider_transaction_id)throw new HttpError(409,"The crypto payment has not been initialized.");
-  const r=await fetch("https://api.nowpayments.io/v1/payment/"+encodeURIComponent(intent.provider_transaction_id),{headers:{"x-api-key":process.env.NOWPAYMENTS_API_KEY},signal:AbortSignal.timeout(15000)});
-  const p=await r.json().catch(()=>({}));
-  if(!r.ok||String(p.order_id)!==reference||String(p.price_currency||"").toLowerCase()!=="usd"||Math.abs(Number(p.price_amount)-Number(intent.amount))>0.01)throw new HttpError(502,"Could not verify the crypto payment against this Aurapay deposit.");
-  const status=String(p.payment_status||"").toLowerCase();
-  if(status==="finished"){await rpc("aurapay_credit_deposit",{p_reference:reference,p_provider_transaction_id:String(intent.provider_transaction_id)});return send(res,200,{reference,status:"finished",credited:true});}
-  if(["failed","expired","refunded"].includes(status))await db("aurapay_deposit_intents?reference=eq."+encodeURIComponent(reference),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status:"failed"})});
-  return send(res,200,{reference,status,credited:false});
- }
  if(url.pathname==="/api/transfers/rates"&&req.method==="GET"){
   await requireVerifiedKyc(user.id);
   const source="NGN";
@@ -275,7 +310,7 @@ async function api(req,res,url){
  }
 
  if(url.pathname==="/api/developer/keys"&&req.method==="GET"){const keys=await db("aurapay_developer_api_keys?user_id=eq."+encodeURIComponent(user.id)+"&select=id,name,key_prefix,scopes,created_at,last_used_at,expires_at,revoked_at&order=created_at.desc");return send(res,200,{keys});}
- if(url.pathname==="/api/developer/keys"&&req.method==="POST"){const b=await body(req);const name=String(b.name||"").trim().slice(0,80);if(name.length<2)throw new HttpError(400,"Give this API key a name.");const allowed=["wallet:read","wallet:create","transactions:read","transactions:write"];const scopes=Array.isArray(b.scopes)?[...new Set(b.scopes.filter(x=>allowed.includes(x)))]:allowed;if(!scopes.length)throw new HttpError(400,"Select at least one API permission.");const secret="ap_live_"+crypto.randomBytes(32).toString("base64url");const hash=crypto.createHash("sha256").update(secret).digest("hex");const expiresAt=new Date(Date.now()+365*86400000).toISOString();const created=await db("aurapay_developer_api_keys",{method:"POST",headers:{Prefer:"return=representation"},body:JSON.stringify({user_id:user.id,name,key_prefix:secret.slice(0,18),key_hash:hash,scopes,expires_at:expiresAt})});return send(res,201,{key:secret,record:created?.[0]||null,message:"Copy this key now. It will not be shown again."});}
+ if(url.pathname==="/api/developer/keys"&&req.method==="POST"){const b=await body(req);const name=String(b.name||"").trim().slice(0,80);if(name.length<2)throw new HttpError(400,"Give this API key a name.");const allowed=["wallet:read","wallet:create","transactions:read","transactions:write","cards:read","cards:write","crypto:read","crypto:write"];const scopes=Array.isArray(b.scopes)?[...new Set(b.scopes.filter(x=>allowed.includes(x)))]:allowed;if(!scopes.length)throw new HttpError(400,"Select at least one API permission.");const secret="ap_live_"+crypto.randomBytes(32).toString("base64url");const hash=crypto.createHash("sha256").update(secret).digest("hex");const expiresAt=new Date(Date.now()+365*86400000).toISOString();const created=await db("aurapay_developer_api_keys",{method:"POST",headers:{Prefer:"return=representation"},body:JSON.stringify({user_id:user.id,name,key_prefix:secret.slice(0,18),key_hash:hash,scopes,expires_at:expiresAt})});return send(res,201,{key:secret,record:created?.[0]||null,message:"Copy this key now. It will not be shown again."});}
  const revokeKey=url.pathname.match(/^\/api\/developer\/keys\/([0-9a-f-]{36})$/i);if(revokeKey&&req.method==="DELETE"){const rows=await db("aurapay_developer_api_keys?id=eq."+revokeKey[1]+"&user_id=eq."+encodeURIComponent(user.id)+"&select=id");if(!rows?.length)throw new HttpError(404,"API key not found.");await db("aurapay_developer_api_keys?id=eq."+revokeKey[1]+"&user_id=eq."+encodeURIComponent(user.id),{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({revoked_at:new Date().toISOString()})});return send(res,200,{ok:true});}
 
  if(url.pathname==="/api/kyc/submit"&&req.method==="POST"){
