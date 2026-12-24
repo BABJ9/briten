@@ -120,6 +120,18 @@ async function api(req,res,url){
 
  const user=await userFrom(req);
 
+ if(url.pathname==="/api/crypto/market"&&req.method==="GET"){
+  const ids="bitcoin,ethereum,tether,binancecoin,solana";
+  const marketUrl="https://api.coingecko.com/api/v3/simple/price?ids="+ids+"&vs_currencies=usd,ngn&include_24hr_change=true";
+  let marketResponse,marketData;
+  try{marketResponse=await fetch(marketUrl,{headers:{Accept:"application/json"},signal:AbortSignal.timeout(12000)});marketData=await marketResponse.json().catch(()=>({}));}
+  catch{throw new HttpError(503,"Crypto market prices are temporarily unavailable.");}
+  if(!marketResponse.ok)throw new HttpError(503,"Crypto market prices are temporarily unavailable.");
+  const names={bitcoin:["Bitcoin","BTC"],ethereum:["Ethereum","ETH"],tether:["Tether","USDT"],binancecoin:["BNB","BNB"],solana:["Solana","SOL"]};
+  const assets=Object.entries(names).map(([id,[name,symbol]])=>({id,name,symbol,usd:Number(marketData[id]?.usd||0),ngn:Number(marketData[id]?.ngn||0),change24h:Number(marketData[id]?.usd_24h_change||0)})).filter(x=>x.usd>0&&x.ngn>0);
+  return send(res,200,{assets,updatedAt:new Date().toISOString()});
+ }
+
  if(url.pathname==="/api/nowpayments/deposits"&&["POST","GET"].includes(req.method))throw new HttpError(410,"Crypto deposits are disabled. Add money only by transferring to your permanent Aurapay NGN account.");
  if(url.pathname==="/api/nowpayments/deposits"&&req.method==="POST"){
   await requireVerifiedKyc(user.id);env("NOWPAYMENTS_API_KEY");
@@ -376,5 +388,5 @@ async function api(req,res,url){
  throw new HttpError(404,"API route not found.");
 }
 const mime={".html":"text/html; charset=utf-8",".css":"text/css; charset=utf-8",".js":"text/javascript; charset=utf-8",".svg":"image/svg+xml",".png":"image/png",".jpg":"image/jpeg",".webp":"image/webp"};
-async function staticFile(req,res,url){if(url.pathname==="/config.js"){res.writeHead(200,{"Content-Type":"text/javascript; charset=utf-8","Cache-Control":"no-store"});return res.end("window.AURAPAY_CONFIG="+JSON.stringify({supabaseUrl:SUPABASE_URL,supabasePublishableKey:SUPABASE_PUBLISHABLE_KEY,currencies:CURRENCIES})+";");}let rel=url.pathname==="/travel"?"travel.html":url.pathname==="/dashboard"||["/payouts","/bill-payments","/kyc","/developers","/api-docs"].includes(url.pathname)?"index.html":url.pathname==="/"?"landing.html":["/login","/signin","/signup"].includes(url.pathname)?"login.html":decodeURIComponent(url.pathname.slice(1));if(rel.includes("..")||rel.startsWith("api/"))return send(res,404,{error:"Not found"});const file=path.join(PUBLIC,rel);try{const data=await fs.readFile(file);res.writeHead(200,{"Content-Type":mime[path.extname(file)]||"application/octet-stream","Cache-Control":rel.endsWith(".html")?"no-store":"public,max-age=300","X-Frame-Options":"DENY","X-Content-Type-Options":"nosniff"});res.end(data);}catch{return send(res,404,{error:"Not found"});}}
+async function staticFile(req,res,url){if(url.pathname==="/config.js"){res.writeHead(200,{"Content-Type":"text/javascript; charset=utf-8","Cache-Control":"no-store"});return res.end("window.AURAPAY_CONFIG="+JSON.stringify({supabaseUrl:SUPABASE_URL,supabasePublishableKey:SUPABASE_PUBLISHABLE_KEY,currencies:CURRENCIES})+";");}let rel=url.pathname==="/travel"?"travel.html":url.pathname==="/dashboard"||["/payouts","/bill-payments","/kyc","/developers","/api-docs","/crypto"].includes(url.pathname)?"index.html":url.pathname==="/"?"landing.html":["/login","/signin","/signup"].includes(url.pathname)?"login.html":decodeURIComponent(url.pathname.slice(1));if(rel.includes("..")||rel.startsWith("api/"))return send(res,404,{error:"Not found"});const file=path.join(PUBLIC,rel);try{const data=await fs.readFile(file);res.writeHead(200,{"Content-Type":mime[path.extname(file)]||"application/octet-stream","Cache-Control":rel.endsWith(".html")?"no-store":"public,max-age=300","X-Frame-Options":"DENY","X-Content-Type-Options":"nosniff"});res.end(data);}catch{return send(res,404,{error:"Not found"});}}
 http.createServer(async(req,res)=>{const url=new URL(req.url||"/","http://"+(req.headers.host||"localhost"));try{if(url.pathname.startsWith("/api/"))await api(req,res,url);else if(req.method==="GET"||req.method==="HEAD")await staticFile(req,res,url);else send(res,405,{error:"Method not allowed"});}catch(e){const s=Number(e.status||500);if(s>=500)console.error("Aurapay error:",e.message);if(!res.headersSent)send(res,s,{error:e instanceof HttpError?e.message:"The request could not be completed. Please retry."});else res.end();}}).listen(PORT,"0.0.0.0",()=>console.log("Aurapay-bm listening on "+PORT));
