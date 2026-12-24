@@ -64,7 +64,7 @@ async function getFxQuote(){
  const source=form.elements.sourceCurrency.value,destination=form.elements.destinationCurrency.value,amount=form.elements.amount.value;
  const box=$("fxQuote"),button=$("getFxQuote");button.disabled=true;box.textContent="Fetching live transfer rate…";$("fxError").textContent="";
  try{const q=await request("/api/transfers/rates?sourceCurrency="+encodeURIComponent(source)+"&destinationCurrency="+encodeURIComponent(destination)+"&amount="+encodeURIComponent(amount));
- box.textContent="Live quote: "+money(q.sourceAmount,source)+" debited from your "+source+" wallet → "+money(q.destinationAmount,destination)+" received. Rate: 1 "+source+" = "+Number(q.rate).toFixed(8)+" "+destination+". Rates can change before submission.";
+ box.textContent="Live quote: "+money(q.sourceAmount,source)+" transfer amount + "+money(q.platformFee,source)+" (5% platform fee) = "+money(q.totalDebit,source)+" total debit. Recipient receives "+money(q.destinationAmount,destination)+". Rate: 1 "+source+" = "+Number(q.rate).toFixed(8)+" "+destination+". Rates can change before submission.";
  }catch(e){box.textContent="No quote available."; $("fxError").textContent=e.message;}finally{button.disabled=false;}
 }
 $("getFxQuote")?.addEventListener("click",getFxQuote);
@@ -74,7 +74,7 @@ $("fxAmount")?.addEventListener("change",getFxQuote);
 $("crossBorderForm")?.addEventListener("submit",async e=>{
  e.preventDefault();const form=e.currentTarget,button=$("submitFxPayout");button.disabled=true;button.textContent="Submitting securely…";$("fxError").textContent="";
  const data=Object.fromEntries(new FormData(form));data.idempotencyKey=sessionStorage.getItem("aurapay-fx-idem")||crypto.randomUUID();sessionStorage.setItem("aurapay-fx-idem",data.idempotencyKey);
- try{const result=await request("/api/transfers/cross-border",{method:"POST",body:JSON.stringify(data)});toast(result.message||"International payout submitted.");$("fxQuote").textContent="Reference: "+result.reference+" · Status: "+result.status+" · Debited "+money(result.sourceAmount,result.sourceCurrency)+" · Recipient amount "+money(result.destinationAmount,result.destinationCurrency);if(["successful","failed","reversed"].includes(String(result.status).toLowerCase()))sessionStorage.removeItem("aurapay-fx-idem");await refresh();}
+ try{const result=await request("/api/transfers/cross-border",{method:"POST",body:JSON.stringify(data)});toast(result.message||"International payout submitted.");$("fxQuote").textContent="Reference: "+result.reference+" · Status: "+result.status+" · Transfer "+money(result.sourceAmount,result.sourceCurrency)+" + fee "+money(result.platformFee,result.sourceCurrency)+" = total "+money(result.totalDebit,result.sourceCurrency)+" · Recipient amount "+money(result.destinationAmount,result.destinationCurrency);if(["successful","failed","reversed"].includes(String(result.status).toLowerCase()))sessionStorage.removeItem("aurapay-fx-idem");await refresh();}
  catch(err){$("fxError").textContent=err.message;if(/rejected|failed|returned/i.test(err.message))sessionStorage.removeItem("aurapay-fx-idem");}
  finally{button.disabled=false;button.textContent="Send international payout";}
 });
