@@ -160,6 +160,24 @@ async function api(req,res,url){
 
  const user=await userFrom(req);
 
+ if(url.pathname==="/api/nowpayments/status"&&req.method==="GET"){return send(res,200,await nowpayments("/v1/status"));}
+ if(url.pathname==="/api/nowpayments/invoice-payments"&&req.method==="POST"){
+  const b=await body(req),iid=String(b.invoiceId||"").trim(),payCurrency=String(b.payCurrency||"").toLowerCase();
+  if(!iid||! /^[a-z0-9]{2,20}$/.test(payCurrency))throw new HttpError(400,"Provide a valid invoiceId and payCurrency.");
+  const invoices=await db("aurapay_nowpayments_orders?user_id=eq."+encodeURIComponent(user.id)+"&provider_payment_id=eq."+encodeURIComponent(iid)+"&payment_type=eq.invoice&select=reference,order_id,price_amount,price_currency");
+  const invoice=invoices?.[0];if(!invoice)throw new HttpError(404,"Aurapay invoice not found.");
+  const payload={iid,pay_currency:payCurrency,purchase_id:String(b.purchaseId||invoice.order_id).slice(0,100),order_description:String(b.description||"Aurapay invoice payment").slice(0,255)};
+  if(b.customerEmail)payload.customer_email=String(b.customerEmail).slice(0,254);
+  if(b.payoutAddress)payload.payout_address=String(b.payoutAddress).slice(0,255);
+  if(b.payoutCurrency)payload.payout_currency=String(b.payoutCurrency).toLowerCase();
+  if(b.payoutExtraId)payload.payout_extra_id=String(b.payoutExtraId).slice(0,100);
+  return send(res,201,await nowpayments("/v1/invoice-payment",{method:"POST",body:JSON.stringify(payload)}));
+ }
+ const nowPayEstimate=url.pathname.match(/^\\/api\\/nowpayments\\/payments\\/([0-9]+)\\/update-estimate$/);
+ if(nowPayEstimate&&req.method==="POST"){
+  const rows=await db("aurapay_nowpayments_orders?user_id=eq."+encodeURIComponent(user.id)+"&provider_payment_id=eq."+encodeURIComponent(nowPayEstimate[1])+"&select=id,provider_payment_id");if(!rows?.[0])throw new HttpError(404,"Payment not found.");
+  return send(res,200,await nowpayments("/v1/payment/"+encodeURIComponent(nowPayEstimate[1])+"/update-merchant-estimate",{method:"POST",body:"{}"}));
+ }
  if(url.pathname==="/api/nowpayments/currencies"&&req.method==="GET"){const d=await nowpayments("/v1/currencies");return send(res,200,d);}
  if(url.pathname==="/api/nowpayments/minimum"&&req.method==="GET"){const from=String(url.searchParams.get("from")||"btc").toLowerCase(),to=String(url.searchParams.get("to")||"usd").toLowerCase();if(!/^[a-z0-9]{2,20}$/.test(from)||!/^[a-z0-9]{2,20}$/.test(to))throw new HttpError(400,"Choose valid payment currencies.");return send(res,200,await nowpayments("/v1/min-amount?currency_from="+encodeURIComponent(from)+"&currency_to="+encodeURIComponent(to)));}
  if(url.pathname==="/api/nowpayments/estimate"&&req.method==="GET"){const amountValue=amount(url.searchParams.get("amount")),from=String(url.searchParams.get("from")||"usd").toLowerCase(),to=String(url.searchParams.get("to")||"btc").toLowerCase();return send(res,200,await nowpayments("/v1/estimate?amount="+encodeURIComponent(amountValue)+"&currency_from="+encodeURIComponent(from)+"&currency_to="+encodeURIComponent(to)));}
