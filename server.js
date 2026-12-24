@@ -137,7 +137,7 @@ async function api(req,res,url){
    const issuerUrl=process.env.CARD_ISSUER_API_URL.replace(/\\/+$/,"")+"/cards/"+encodeURIComponent(card.provider_card_id)+"/"+action;
    let response,data;try{response=await fetch(issuerUrl,{method:"POST",headers:{Authorization:"Bearer "+process.env.CARD_ISSUER_API_KEY,"Content-Type":"application/json"},body:"{}",signal:AbortSignal.timeout(15000)});data=await response.json().catch(()=>({}));}catch{throw new HttpError(502,"The card issuer is temporarily unreachable.");}
    if(!response.ok)throw new HttpError(502,"The issuer could not "+action+" this card.");
-   const status=action==="freeze"?"frozen":"active";await db("aurapay_developer_cards?id=eq."+cardId,{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status,updated_at:new Date().toISOString(),metadata:{last_issuer_response:data}})});
+   const status=action==="freeze"?"frozen":"active";await db("aurapay_developer_cards?id=eq."+cardId,{method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({status,updated_at:new Date().toISOString(),metadata:{last_action:action,last_action_at:new Date().toISOString()}})});
    return send(res,200,{ok:true,status});
   }
   const customerMatch=customerRoute?customerParts:null;
